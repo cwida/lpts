@@ -197,8 +197,8 @@ SELECT union_tag(1::INTEGER::UNION(f1 VARCHAR, t DOUBLE, f2 BOOLEAN));
 # ============================================================
 # Integer boundary + BIT-filter constant type fidelity
 # ============================================================
-# INT_MIN (-2147483648) is the one INTEGER value whose bare literal re-parses as BIGINT (2147483648
-# overflows INT32, then negated), so its type is lost on the round-trip. LPTS casts it explicitly.
+# A bare INT_MIN (-2147483648) literal can bind as BIGINT, depending on the DuckDB version.
+# A folded INTEGER value must round-trip as INTEGER.
 
 query II
 SELECT '2147483647.1'::INTEGER AS a, '-2147483648.1'::INTEGER AS b;
@@ -218,10 +218,13 @@ SELECT '10000000000000000000000000000000'::BIT::INT;
 statement ok
 SELECT -2::INTEGER * 1073741824::INTEGER;
 
-# DuckDB 2.0 parses its native minimum INTEGER literal as INTEGER (not BIGINT), so the native
-# constant exporter no longer needs an explicit cast around this folded value.
+# The native constant exporter adds exactly the cast needed by this parser's literal typing.
 query I
-SELECT sql LIKE '%SELECT  -2147483648 AS scalar_0%' FROM lpts_query('SELECT ''-2147483648.1''::INTEGER');
+SELECT sql LIKE CASE WHEN typeof(-2147483648) = 'INTEGER'
+                    THEN '%SELECT  -2147483648 AS scalar_0%'
+                    ELSE '%SELECT  CAST(-2147483648 AS INTEGER) AS scalar_0%'
+               END
+FROM lpts_query('SELECT ''-2147483648.1''::INTEGER');
 ----
 true
 
@@ -350,3 +353,13 @@ CHECKPOINT;
 
 statement ok
 SELECT j,variant_typeof(j),struct_pack(value := j),[j] FROM mixed_variants;
+
+# A UNION's active tag and full type survive a SQL round trip, including an opaque member.
+query II
+SELECT union_tag(v)::VARCHAR, union_extract(v, 'i')
+FROM (VALUES (union_value(i := 42)::UNION(i INTEGER, t TYPE)),
+             (union_value(t := NULL::TYPE)::UNION(i INTEGER, t TYPE))) t(v)
+ORDER BY 1;
+----
+i	42
+t	NULL

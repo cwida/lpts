@@ -210,3 +210,83 @@ statement ok
 SELECT DISTINCT id, CAST(NULL AS VARCHAR) AS machine_key, 'Ready' AS category,
     'Not Ready' AS state, 'Low' AS lower_bound, 'High' AS upper_bound
 FROM empty_distinct_constants;
+
+# The implicit VARCHAR argument cast must not turn numeric ordering into lexical ordering.
+query I
+SELECT string_agg(DISTINCT age, ',' ORDER BY age) FROM users;
+----
+25,30
+
+statement ok
+CREATE TABLE distinct_variant_order(v VARIANT);
+INSERT INTO distinct_variant_order VALUES (2::VARIANT), (10::VARIANT), (2::VARIANT);
+
+query I
+SELECT string_agg(DISTINCT v, ',' ORDER BY v) FROM distinct_variant_order;
+----
+2,10
+
+# A shared argument cast can be factored into the input projection. The ordered
+# and unordered aggregates still use their respective distinct keys.
+query II
+SELECT string_agg(DISTINCT v, ',' ORDER BY v),
+       list_sort(string_split(string_agg(DISTINCT v, ','), ','))
+FROM distinct_variant_order;
+----
+2,10	[10, 2]
+
+# A sort expression can depend on the input without being the input itself.
+query II
+SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
+       string_agg(DISTINCT i::VARCHAR, ',' ORDER BY upper(i::VARCHAR))
+FROM (VALUES (-10), (2), (-10)) t(i);
+----
+2,-10	-10,2
+
+# Both the cast and the sort key can be shared projection outputs.
+statement ok
+CREATE TABLE ordered_input(g INTEGER, i INTEGER);
+INSERT INTO ordered_input VALUES (1,-10), (1,2), (1,-10);
+
+statement ok
+CREATE TABLE collated_ordered_input(g INTEGER, s VARCHAR);
+INSERT INTO collated_ordered_input VALUES (1,'A'), (1,'a'), (1,'b');
+
+foreach merged true false
+
+statement ok
+SET lpts_merge_pipeline = {merged};
+
+query II
+SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
+       string_agg(DISTINCT i, '.' ORDER BY abs(i))
+FROM ordered_input GROUP BY g;
+----
+2,-10	2.-10
+
+query II
+SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
+       list(DISTINCT i ORDER BY abs(i))
+FROM ordered_input GROUP BY g;
+----
+2,-10	[2, -10]
+
+# Shared sort expressions may span several projections. Both ORDER BY binding and
+# DISTINCT must preserve the argument's collation.
+query III
+SELECT lower(string_agg(DISTINCT s COLLATE NOCASE, ',' ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE)),
+       lower(string_agg(DISTINCT s COLLATE NOCASE, ':' ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE)),
+       list_transform(list(DISTINCT s COLLATE NOCASE ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE), lambda x: lower(x))
+FROM collated_ordered_input GROUP BY g;
+----
+a,b	a:b	[a, b]
+
+# The pre-cast value may already be available from a lower projection.
+query II
+SELECT string_agg(DISTINCT i + 1, ',' ORDER BY abs(i + 1), i + 1),
+       list(DISTINCT i + 1 ORDER BY abs(i + 1), i + 1)
+FROM ordered_input GROUP BY g;
+----
+3,-9	[3, -9]
+
+endloop

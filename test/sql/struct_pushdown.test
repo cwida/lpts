@@ -94,3 +94,12 @@ SELECT info::STRUCT(b BOOLEAN, a INTEGER) FROM ts ORDER BY id;
 {'b': true, 'a': 42}
 NULL
 {'b': false, 'a': NULL}
+
+# A collation on a field of a newly constructed struct affects DISTINCT.
+query I
+SELECT count(*) FROM (
+  SELECT DISTINCT {'a': x COLLATE NOCASE, 'b': 1}
+  FROM (VALUES ('A'), ('a'), ('b')) t(x)
+);
+----
+2

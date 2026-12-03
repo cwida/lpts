@@ -207,3 +207,20 @@ query I
 SELECT sql LIKE '%''string_agg'', ''-''%' FROM lpts_query('SELECT array_to_string([i, i+1], ''-'') FROM range(3) t(i)');
 ----
 true
+
+# The DATE bound determines the output type before the binder's kernel coercion.
+statement ok
+CREATE TABLE bin_dates(d DATE);
+INSERT INTO bin_dates VALUES (DATE '2024-01-01'), (DATE '2024-01-05');
+
+query I
+SELECT equi_width_bins(min(d), max(d), 2, false) FROM bin_dates;
+----
+[2024-01-03, 2024-01-05]
+
+query II
+SELECT equi_width_bins(min(d::TIMESTAMP_MS), max(d::TIMESTAMP_MS), 2, false),
+       equi_width_bins(min(k), max(k), 2, false)
+FROM (SELECT d, CASE WHEN d = DATE '2024-01-01' THEN 1::UBIGINT ELSE 10::UBIGINT END k FROM bin_dates);
+----
+['2024-01-03 00:00:00', '2024-01-05 00:00:00']	[6, 10]
