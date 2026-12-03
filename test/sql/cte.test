@@ -379,3 +379,13 @@ statement error
 SELECT sql FROM lpts_query('WITH RECURSIVE cte(x,y) USING KEY (x) AS (SELECT 1, 0 UNION ALL SELECT x, y+1 FROM cte WHERE y < 10) TABLE cte');
 ----
 LPTS_UNSUPPORTED_RECURSIVE_CTE
+
+# HAVING creates a single aggregate group even when all aggregate outputs are pruned.
+foreach rows 0 3
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM range(${rows}) HAVING true);
+----
+1
+
+endloop

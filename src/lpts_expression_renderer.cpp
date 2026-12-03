@@ -407,9 +407,25 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 	}
 }
 
+static string RenderDuckDBConstant(const Value &value) {
+	const auto &type = value.type();
+	if (type.id() == LogicalTypeId::UNION && UnionType::GetMemberCount(type) > 1) {
+		// A union can have an opaque member such as TYPE. Render the active
+		// member directly and cast to restore the complete member list.
+		if (value.IsNull()) {
+			return "CAST(NULL AS " + RenderCastTargetType(type, SqlDialect::DUCKDB) + ")";
+		}
+		auto tag = UnionValue::GetTag(value);
+		return "CAST(system.main.union_value(" + SQLQuotedIdentifier::ToString(UnionType::GetMemberName(type, tag)) +
+		       " := " + RenderDuckDBConstant(UnionValue::GetValue(value)) + ") AS " +
+		       RenderCastTargetType(type, SqlDialect::DUCKDB) + ")";
+	}
+	return ConstantExpression::FromValue(value)->ToString();
+}
+
 static string RenderConstantForDialect(const BoundConstantExpression &constant, SqlDialect dialect) {
 	if (IsDuckDBDialect(dialect)) {
-		return ConstantExpression::FromValue(constant.GetValue())->ToString();
+		return RenderDuckDBConstant(constant.GetValue());
 	}
 	return RenderValueForDialect(constant.GetValue(), dialect);
 }
@@ -1854,9 +1870,28 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 					           func_expr.GetChildren()[i]->GetAlias().GetIdentifierName().find('(') == string::npos) {
 						expr_str << "\"" << func_expr.GetChildren()[i]->GetAlias().GetIdentifierName() << "\" := ";
 					}
+					const auto &child = *func_expr.GetChildren()[i];
+					const auto &return_type = func_expr.GetReturnType();
 					string converted_date_format;
-					if (i == 1 && IsDateFormatFunction(func_expr.Function().GetName().GetIdentifierName()) &&
-					    TryRenderConvertedDateFormat(func_expr.GetChildren()[i], dialect, converted_date_format)) {
+					if (IsDuckDBDialect(dialect) && is_struct_pack &&
+					    child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+					    i < StructType::GetChildCount(return_type) &&
+					    StructType::GetChildType(return_type, i).id() == LogicalTypeId::VARCHAR &&
+					    !StringType::GetCollation(StructType::GetChildType(return_type, i)).empty()) {
+						expr_str << "(" << ExpressionToAliasedString(child) << ") COLLATE "
+						         << SQLIdentifier(StringType::GetCollation(StructType::GetChildType(return_type, i)));
+					} else if (IsDuckDBDialect(dialect) && func_name == "equi_width_bins" && i < 2 &&
+					           return_type.id() == LogicalTypeId::LIST &&
+					           ListType::GetChildType(return_type).id() == LogicalTypeId::DATE &&
+					           BoundCastExpression::IsCast(child) &&
+					           BoundCastExpression::Child(child.Cast<BoundFunctionExpression>()).GetReturnType().id() ==
+					               LogicalTypeId::DATE) {
+						// Binding derives the bins' type before coercing bounds for execution.
+						expr_str << ExpressionToAliasedString(
+						    BoundCastExpression::Child(child.Cast<BoundFunctionExpression>()));
+					} else if (i == 1 && IsDateFormatFunction(func_expr.Function().GetName().GetIdentifierName()) &&
+					           TryRenderConvertedDateFormat(func_expr.GetChildren()[i], dialect,
+					                                        converted_date_format)) {
 						expr_str << converted_date_format;
 					} else if (func_name == "equi_width_bins" &&
 					           func_expr.GetChildren()[i]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&

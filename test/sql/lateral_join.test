@@ -25,3 +25,18 @@ SELECT w_id, slot FROM lateral_wh w CROSS JOIN LATERAL (SELECT generate_series A
 3	1
 3	2
 3	3
+
+require json
+
+# The lateral function's second output retains its position when the first is pruned.
+statement ok
+CREATE TABLE lateral_docs(id INT, doc JSON);
+INSERT INTO lateral_docs VALUES (1, '{"a":1}'), (2, '{"a":2}');
+
+query II
+SELECT lateral_docs.id, jt.value::INTEGER
+FROM lateral_docs, LATERAL json_tree(doc) jt
+WHERE jt.type = 'UBIGINT' ORDER BY lateral_docs.id;
+----
+1	1
+2	2

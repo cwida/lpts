@@ -210,3 +210,27 @@ statement ok
 SELECT DISTINCT id, CAST(NULL AS VARCHAR) AS machine_key, 'Ready' AS category,
     'Not Ready' AS state, 'Low' AS lower_bound, 'High' AS upper_bound
 FROM empty_distinct_constants;
+
+# The implicit VARCHAR argument cast must not turn numeric ordering into lexical ordering.
+query I
+SELECT string_agg(DISTINCT age, ',' ORDER BY age) FROM users;
+----
+25,30
+
+statement ok
+CREATE TABLE distinct_variant_order(v VARIANT);
+INSERT INTO distinct_variant_order VALUES (2::VARIANT), (10::VARIANT), (2::VARIANT);
+
+query I
+SELECT string_agg(DISTINCT v, ',' ORDER BY v) FROM distinct_variant_order;
+----
+2,10
+
+# A shared argument cast can be factored into the input projection. The ordered
+# and unordered aggregates still use their respective distinct keys.
+query II
+SELECT string_agg(DISTINCT v, ',' ORDER BY v),
+       list_sort(string_split(string_agg(DISTINCT v, ','), ','))
+FROM distinct_variant_order;
+----
+2,10	[10, 2]

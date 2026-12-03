@@ -1501,7 +1501,9 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		auto cte_list = AstToCteList(*ast, dialect);
 		rewritten_sql = cte_list->ToQuery(true);
 		rewrite_stage = CheckRewriteStage::REWRITTEN_REPLAN;
-		auto rewritten = PlanQuery(input.context, rewritten_sql);
+		// Compare two normally optimized executions. Translation still uses the
+		// reusable, data-independent plan above.
+		auto rewritten = PlanQuery(input.context, rewritten_sql, /*native_optimizer=*/true);
 		rewritten->ResolveOperatorTypes();
 		if (rewritten->types.size() != col_count) {
 			throw InvalidInputException("LPTS check: rewritten query has %llu columns but the original has %llu",

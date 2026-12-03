@@ -220,6 +220,10 @@ string RenderSelectPretty(const SelectParts &p, const vector<string> &out_names,
 	const size_t expr_col = pos + ((!p.group_by.empty() || !p.order_items.empty()) ? 10 : 8);
 	vector<string> select_items;
 	select_items.reserve(p.select_exprs.size());
+	if (p.select_exprs.empty()) {
+		// Preserve the cardinality of an internal relation with no named outputs.
+		select_items.emplace_back("1");
+	}
 	for (size_t i = 0; i < p.select_exprs.size(); i++) {
 		if (out_names.empty()) {
 			select_items.push_back(p.select_exprs[i]);

@@ -71,3 +71,12 @@ SELECT k, val FROM read_parquet('__TEST_DIR__/hp/*/*.parquet') WHERE k = 'a' ORD
 # a hive read without a partition filter is unaffected (no file_filters to re-apply)
 statement ok
 SELECT k, val FROM read_parquet('__TEST_DIR__/hp/*/*.parquet') ORDER BY val;
+
+# Native Hive partition options define the generated key's type.
+query II
+SELECT val, k FROM read_parquet('{TEST_DIR}/hp/*/*.parquet',
+    hive_partitioning = true, hive_types = {'k': 'VARCHAR'}) ORDER BY val;
+----
+1	a
+2	b
+3	a

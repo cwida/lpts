@@ -353,3 +353,13 @@ CHECKPOINT;
 
 statement ok
 SELECT j,variant_typeof(j),struct_pack(value := j),[j] FROM mixed_variants;
+
+# A UNION's active tag and full type survive a SQL round trip, including an opaque member.
+query II
+SELECT union_tag(v)::VARCHAR, union_extract(v, 'i')
+FROM (VALUES (union_value(i := 42)::UNION(i INTEGER, t TYPE)),
+             (union_value(t := NULL::TYPE)::UNION(i INTEGER, t TYPE))) t(v)
+ORDER BY 1;
+----
+i	42
+t	NULL

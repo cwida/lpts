@@ -1144,42 +1144,21 @@ private:
 							func_str << RenderParameterValue(get.parameters[i]);
 						}
 					}
-					// hive_partitioning / filename add columns derived from the file *path* (partition keys,
-					// the source filename). LPTS reads back specific resolved files, so it cannot reproduce
-					// those path-derived columns — fail explicitly rather than emit a query that reads
-					// different columns.
+					const bool native = dialect == SqlDialect::DUCKDB;
+					bool has_schema = false, has_hive_partitioning = false;
+					// Keep the options that determine the reader's bound columns and types.
 					for (const auto &named_param : get.named_parameters) {
-						const string lower_name = StringUtil::Lower(named_param.first.GetIdentifierName());
-						if ((lower_name == "hive_partitioning" || lower_name == "filename") &&
+						const auto name = StringUtil::Lower(named_param.first.GetIdentifierName());
+						has_schema |= name == "schema";
+						has_hive_partitioning |= name == "hive_partitioning";
+						if ((name == "filename" || (!native && name == "hive_partitioning")) &&
 						    !named_param.second.IsNull() && named_param.second.GetValue<bool>()) {
-							ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "table_function_option",
-							                        named_param.first.GetIdentifierName(), "LOGICAL_GET",
-							                        "path-derived columns (hive partitioning / filename) cannot be "
-							                        "reproduced as static SQL");
+							ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "table_function_option", name,
+							                        "LOGICAL_GET",
+							                        "the target scan cannot reproduce path-derived columns");
 						}
-					}
-					// Named parameters (read_csv header=, types=, delim=, columns=, ...). Dropping these
-					// changes what the function reads (e.g. without header=0 the first row is treated as a
-					// header), so reproduce each as `name = <literal>` to round-trip faithfully.
-					//
-					// union_by_name MUST be preserved: it unifies differing per-file schemas into a superset
-					// (missing columns → NULL, structs widened), so the bound column TYPES depend on it.
-					// Dropping it makes read_parquet use only the first file's schema and coerce the rest,
-					// changing types/values. The positional `_tf(...)` alias below is built from the bound
-					// (union) output positions, so re-emitting union_by_name round-trips correctly.
-					//
-					// hive_partitioning must be preserved when explicitly FALSE: read_parquet auto-detects
-					// hive partitioning by default, so dropping `hive_partitioning=0` lets a path like
-					// `.../x=1/...` silently turn `x` into a path-derived column (different values). An
-					// explicit TRUE already failed above (path-derived columns are unreproducible), so only a
-					// FALSE reaches here and re-emitting it disables the auto-detection. filename / hive_types
-					// are path-derived (filename=TRUE failed above; a stray FALSE / hive_types alongside
-					// hive_partitioning=FALSE is inert) — keep skipping them.
-					static const std::set<string> structural_table_function_params = {"filename", "hive_types",
-					                                                                  "hive_types_autocast"};
-					for (const auto &named_param : get.named_parameters) {
-						if (structural_table_function_params.count(
-						        StringUtil::Lower(named_param.first.GetIdentifierName()))) {
+						if (name == "filename" ||
+						    (!native && (name == "hive_types" || name == "hive_types_autocast"))) {
 							continue;
 						}
 						if (!first_arg) {
@@ -1187,6 +1166,16 @@ private:
 						}
 						first_arg = false;
 						func_str << named_param.first << " = " << named_param.second.ToSQLString();
+					}
+					if (native && get.bind_data && get.function.get_bind_info && has_schema && !has_hive_partitioning) {
+						// A rebound explicit schema can hide inferred Hive columns. Carry the
+						// reader's bound setting forward rather than inferring it from column names.
+						TableFunctionGetBindInfoInput input(context, get.bind_data.get());
+						auto info = get.function.get_bind_info(input);
+						auto hive = info.options.find("hive_partitioning");
+						if (hive != info.options.end() && hive->second.GetValue<bool>()) {
+							func_str << (first_arg ? "" : ", ") << "hive_partitioning = true";
+						}
 					}
 					func_str << ")";
 					// `range(x) WITH ORDINALITY AS t(v, o)`: the ordinality column is part of the scan's
@@ -1223,10 +1212,8 @@ private:
 			}
 
 			idx_t table_function_passthrough_idx = 0;
-			// True while every projected column is a real, named output column of the source (no virtual
-			// or passthrough/rowid columns). When true we can build a correct output-ordered `_tf(...)`
-			// alias for a table function. native_out_positions[i] is the function-output (file) position of
-			// the i-th projected column.
+			// Build an output-ordered alias when the function outputs are real, named columns.
+			// Lateral passthrough columns come last and never belong in the alias.
 			bool all_columns_native = true;
 			vector<idx_t> native_out_positions;
 			bool uses_synthetic_dummy = false;
@@ -1241,7 +1228,6 @@ private:
 				// — recognizable by their foreign table_index. They are already registered in column_map by
 				// the child; just select them under their existing name.
 				if (cb.table_index != get.table_index) {
-					all_columns_native = false;
 					auto &src = FindColumnBinding(cb, "table function passthrough");
 					const string passthrough_name = src->ToUniqueColumnName();
 					column_names.push_back(passthrough_name);
@@ -1425,9 +1411,10 @@ private:
 			// positional alias correct even when projection pushdown reordered or subset the columns
 			// (otherwise a `WHERE` on a non-first column scrambles which name maps to which physical column).
 			vector<string> table_function_alias;
-			if (catalog_entry == nullptr && op->children.empty() && all_columns_native &&
-			    table_name.find('(') != string::npos &&
-			    (native_out_positions.size() == column_names.size() || uses_synthetic_dummy)) {
+			if (catalog_entry == nullptr && all_columns_native && table_name.find('(') != string::npos &&
+			    (op->children.empty() || dialect == SqlDialect::DUCKDB) &&
+			    (native_out_positions.size() + table_function_passthrough_idx == column_names.size() ||
+			     uses_synthetic_dummy)) {
 				// Name EVERY output position with its real bound name (an identity rename): positions and
 				// names then stay correct for projected columns, filter-only columns, and columns the
 				// re-executed function derives itself (e.g. auto-detected hive partition keys — a partial
@@ -1818,13 +1805,55 @@ private:
 				if (ba.IsDistinct()) {
 					agg_str << "DISTINCT ";
 				}
+				// DuckDB binds DISTINCT ordering before coercing string_agg's value to VARCHAR.
+				// A repeated cast can also be factored out into the aggregate's input projection.
+				const Expression *string_agg_value = nullptr;
+				const Expression *variant_order = nullptr;
+				if (dialect == SqlDialect::DUCKDB && agg_name == "string_agg" && ba.IsDistinct() && ba.GetOrderBys() &&
+				    !ba.GetChildren().empty()) {
+					const auto &input = *op->children[0];
+					auto projected_expression = [&](const Expression &expression) -> const Expression & {
+						if (input.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+						    expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+							const auto &projection = input.Cast<LogicalProjection>();
+							const auto &binding = expression.Cast<BoundColumnRefExpression>().Binding();
+							if (binding.table_index == projection.table_index &&
+							    binding.column_index.GetIndex() < projection.expressions.size()) {
+								return *projection.expressions[binding.column_index.GetIndex()];
+							}
+						}
+						return expression;
+					};
+					const auto &value = projected_expression(*ba.GetChildren()[0]);
+					if (BoundCastExpression::IsCast(value) &&
+					    !BoundCastExpression::IsTryCast(value.Cast<BoundFunctionExpression>())) {
+						const auto &uncast = BoundCastExpression::Child(value.Cast<BoundFunctionExpression>());
+						for (const auto &order : ba.GetOrderBys()->orders) {
+							const auto *key = order.expression.get();
+							if (uncast.GetReturnType().id() == LogicalTypeId::VARIANT &&
+							    key->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+								const auto &function = key->Cast<BoundFunctionExpression>();
+								if (function.Function().GetName() == "variant_comparator" &&
+								    function.GetChildren().size() == 1) {
+									key = function.GetChildren()[0].get();
+								}
+							}
+							if (uncast.Equals(projected_expression(*key))) {
+								string_agg_value = key;
+								variant_order = key == order.expression.get() ? nullptr : order.expression.get();
+								break;
+							}
+						}
+					}
+				}
 				vector<string> child_exprs;
 				for (idx_t child_index = 0; child_index < ba.GetChildren().size(); child_index++) {
 					const auto &c = ba.GetChildren()[child_index];
 					if (!op->children.empty()) {
 						RegisterChildBindingFallbacks(*c, op->children[0]->GetColumnBindings());
 					}
-					string child_sql = ExpressionToAliasedString(c);
+					string child_sql = expression_renderer.ExpressionToAliasedString(
+					    child_index == 0 && string_agg_value ? *string_agg_value : *c);
 					const auto &logical_arguments = ba.Function().GetLogicalArguments();
 					if (child_index < logical_arguments.size() &&
 					    logical_arguments[child_index].id() == LogicalTypeId::VARCHAR) {
@@ -1901,7 +1930,8 @@ private:
 						} else {
 							agg_str << ", ";
 						}
-						agg_str << ExpressionToAliasedString(ob.expression);
+						agg_str << expression_renderer.ExpressionToAliasedString(
+						    ob.expression.get() == variant_order ? *string_agg_value : *ob.expression);
 						if (ob.type == OrderType::DESCENDING) {
 							agg_str << " DESC";
 						} else if (ob.type == OrderType::ASCENDING) {
@@ -2025,6 +2055,12 @@ private:
 				}
 			}
 
+			if (cte_column_names.empty()) {
+				// SQL needs a select item. Keep the aggregate so an empty input
+				// still yields one row, and give the witness no logical binding.
+				agg_expressions.emplace_back("count(*)");
+				cte_column_names.push_back("t" + std::to_string(agg_table_index.index) + "_dummy");
+			}
 			string group_by_clause = GroupingSetsToClause(group_names, agg.grouping_sets);
 			return make_uniq<AstAggregateNode>(std::move(group_names), std::move(group_by_clause),
 			                                   std::move(agg_expressions), std::move(cte_column_names));
