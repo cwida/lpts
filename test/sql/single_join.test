@@ -53,7 +53,7 @@ SET VARIABLE guarded_join_sql = (
 
 # Only plans with the scalar check on the join's dependent side need the guard.
 query I
-SELECT contains(getvariable('guarded_join_sql'), 'CASE WHEN EXISTS') =
+SELECT contains(getvariable('guarded_join_sql'), 'system.main.stats(') =
        NOT starts_with(version(), 'v2.0.0');
 ----
 true
@@ -74,6 +74,28 @@ SELECT 200, 'bob' WHERE starts_with(version(), 'v2.0.0');
 
 statement error
 SELECT * FROM query(getvariable('guarded_join_sql'));
+----
+More than one row returned by a subquery used as an expression
+
+# A missing key inside the scan statistics range still evaluates the scalar subquery.
+statement ok
+SET VARIABLE guard_gap_sql = (
+  SELECT sql FROM lpts_query('SELECT l.partkey, o.custkey
+    FROM single_join_lineitem l LEFT JOIN single_join_orders o
+      ON o.custkey = (SELECT c.custkey FROM single_join_customer c)
+    WHERE l.partkey = 600')
+);
+
+statement error
+SELECT l.partkey, o.custkey
+FROM single_join_lineitem l LEFT JOIN single_join_orders o
+  ON o.custkey = (SELECT c.custkey FROM single_join_customer c)
+WHERE l.partkey = 600;
+----
+More than one row returned by a subquery used as an expression
+
+statement error
+SELECT * FROM query(getvariable('guard_gap_sql'));
 ----
 More than one row returned by a subquery used as an expression
 

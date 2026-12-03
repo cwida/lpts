@@ -248,6 +248,10 @@ statement ok
 CREATE TABLE ordered_input(g INTEGER, i INTEGER);
 INSERT INTO ordered_input VALUES (1,-10), (1,2), (1,-10);
 
+statement ok
+CREATE TABLE collated_ordered_input(g INTEGER, s VARCHAR);
+INSERT INTO collated_ordered_input VALUES (1,'A'), (1,'a'), (1,'b');
+
 foreach merged true false
 
 statement ok
@@ -266,5 +270,23 @@ SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
 FROM ordered_input GROUP BY g;
 ----
 2,-10	[2, -10]
+
+# Shared sort expressions may span several projections. Both ORDER BY binding and
+# DISTINCT must preserve the argument's collation.
+query III
+SELECT lower(string_agg(DISTINCT s COLLATE NOCASE, ',' ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE)),
+       lower(string_agg(DISTINCT s COLLATE NOCASE, ':' ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE)),
+       list_transform(list(DISTINCT s COLLATE NOCASE ORDER BY lower(s COLLATE NOCASE), s COLLATE NOCASE), lambda x: lower(x))
+FROM collated_ordered_input GROUP BY g;
+----
+a,b	a:b	[a, b]
+
+# The pre-cast value may already be available from a lower projection.
+query II
+SELECT string_agg(DISTINCT i + 1, ',' ORDER BY abs(i + 1), i + 1),
+       list(DISTINCT i + 1 ORDER BY abs(i + 1), i + 1)
+FROM ordered_input GROUP BY g;
+----
+3,-9	[3, -9]
 
 endloop

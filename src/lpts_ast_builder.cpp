@@ -372,10 +372,15 @@ private:
 					}
 				}
 				break;
-			case LogicalOperatorType::LOGICAL_PROJECTION:
-			case LogicalOperatorType::LOGICAL_ORDER_BY:
 			case LogicalOperatorType::LOGICAL_LIMIT:
 			case LogicalOperatorType::LOGICAL_TOP_N:
+				// A filter above this boundary cannot prove its input empty.
+				if (!filters.empty()) {
+					return;
+				}
+				break;
+			case LogicalOperatorType::LOGICAL_PROJECTION:
+			case LogicalOperatorType::LOGICAL_ORDER_BY:
 			case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
 				break;
 			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -429,9 +434,13 @@ private:
 		auto catalog = table->ParentCatalog().GetName().GetIdentifierName();
 		auto schema = IdentifiersToStrings(table->schema.GetSchemaPath());
 		ApplyOutputQualificationOverrides(catalog, schema);
-		scalar_join_input_guard = "EXISTS (SELECT 1 FROM " +
+		// Native planning can discard the scalar join when statistics prove the filter false.
+		// A runtime search for matching rows would also discard errors for predicates the
+		// optimizer cannot prove false, such as a missing key within the min/max range.
+		scalar_join_input_guard = "(SELECT TRY_CAST((system.main.stats(" + VecToSeparatedList(conditions, " AND ") +
+		                          ")).max AS BOOLEAN) FROM " +
 		                          DialectQualifiedTableName(catalog, schema, table->name.GetIdentifierName(), dialect) +
-		                          " WHERE " + VecToSeparatedList(conditions, " AND ") + ")";
+		                          " LIMIT 1) IS DISTINCT FROM FALSE";
 		guarded_join_inputs.insert(join_inputs.begin(), join_inputs.end());
 	}
 
@@ -1129,18 +1138,32 @@ private:
 			return nullptr;
 		}
 		const auto *projection =
-		    input.type == LogicalOperatorType::LOGICAL_PROJECTION && input_ast.NodeType() == "Project"
+		    input.type == LogicalOperatorType::LOGICAL_PROJECTION && input_ast.NodeType() == "Project" &&
+		            input.Cast<LogicalProjection>().table_index == static_cast<AstProjectNode &>(input_ast).table_index
 		        ? &input.Cast<LogicalProjection>()
 		        : nullptr;
 		auto projected_expression = [&](const Expression &expression) -> const Expression & {
-			if (projection && expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-				const auto &binding = expression.Cast<BoundColumnRefExpression>().Binding();
-				if (binding.table_index == projection->table_index &&
-				    binding.column_index.GetIndex() < projection->expressions.size()) {
-					return *projection->expressions[binding.column_index.GetIndex()];
+			const auto *resolved = &expression;
+			for (auto *node = &input; node->type == LogicalOperatorType::LOGICAL_PROJECTION;
+			     node = node->children[0].get()) {
+				if (resolved->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+					break;
+				}
+				const auto &proj = node->Cast<LogicalProjection>();
+				const auto &binding = resolved->Cast<BoundColumnRefExpression>().Binding();
+				if (binding.table_index == proj.table_index &&
+				    binding.column_index.GetIndex() < proj.expressions.size()) {
+					resolved = proj.expressions[binding.column_index.GetIndex()].get();
 				}
 			}
-			return expression;
+			return *resolved;
+		};
+		std::function<void(unique_ptr<Expression> &)> expand_projections = [&](unique_ptr<Expression> &expression) {
+			const auto &definition = projected_expression(*expression);
+			if (&definition != expression.get()) {
+				expression = definition.Copy();
+			}
+			ExpressionIterator::EnumerateChildren(*expression, expand_projections);
 		};
 
 		const auto &bound_argument = projected_expression(*args[0]);
@@ -1149,15 +1172,15 @@ private:
 		    !BoundCastExpression::IsTryCast(bound_argument.Cast<BoundFunctionExpression>())) {
 			// The binder checks DISTINCT ordering before coercing string_agg's value to VARCHAR.
 			// Stop at the full cast if the user wrote it in their sort expression.
-			const auto &source =
-			    projected_expression(BoundCastExpression::Child(bound_argument.Cast<BoundFunctionExpression>()));
+			const auto &source = BoundCastExpression::Child(bound_argument.Cast<BoundFunctionExpression>());
+			const auto &source_definition = projected_expression(source);
 			const Expression *source_reference = nullptr;
 			std::function<void(const Expression &)> find_source = [&](const Expression &expression) {
 				const auto &resolved = projected_expression(expression);
 				if (source_reference || bound_argument.Equals(resolved)) {
 					return;
 				}
-				if (source.Equals(resolved)) {
+				if (source_definition.Equals(resolved)) {
 					source_reference = &expression;
 				} else {
 					ExpressionIterator::EnumerateChildren(resolved, find_source);
@@ -1180,35 +1203,43 @@ private:
 
 		// Common-subexpression extraction can turn a dependent sort expression into an
 		// unrelated column reference. Reconstruct the dependency within the aggregate's SQL scope.
+		auto expanded_argument = argument->Copy();
+		expand_projections(expanded_argument);
 		unique_ptr<Expression> restored_input;
 		for (idx_t index = 0; index < orders->orders.size(); index++) {
 			const auto &order = *orders->orders[index].expression;
-			const auto &definition = projected_expression(order);
-			if (argument == &bound_argument && (&definition == &order || order.Equals(*args[0]))) {
+			auto definition = order.Copy();
+			expand_projections(definition);
+			if (argument == &bound_argument && (order.Equals(*definition) || order.Equals(*args[0]))) {
 				continue;
 			}
 			if (!restored_input) {
-				auto &project = static_cast<AstProjectNode &>(input_ast);
-				const auto sql = expression_renderer.ExpressionToAliasedString(*argument);
-				auto match = std::find(project.expressions.begin(), project.expressions.end(), sql);
-				idx_t position = match - project.expressions.begin();
-				if (match == project.expressions.end()) {
-					CaseInsensitiveNameSet names;
-					for (const auto &column : project.cte_column_names) {
-						names.insert(column);
+				if (argument == &bound_argument) {
+					restored_input = args[0]->Copy();
+				} else {
+					auto &project = static_cast<AstProjectNode &>(input_ast);
+					const auto sql = expression_renderer.ExpressionToAliasedString(*argument);
+					auto match = std::find(project.expressions.begin(), project.expressions.end(), sql);
+					idx_t position = match - project.expressions.begin();
+					if (match == project.expressions.end()) {
+						CaseInsensitiveNameSet names;
+						for (const auto &column : project.cte_column_names) {
+							names.insert(column);
+						}
+						auto column = MakeDedupedColumn(projection->table_index, "_order_input", "", names, position);
+						project.cte_column_names.push_back(column->ToUniqueColumnName());
+						project.expressions.push_back(sql);
+						project.can_throw |= argument->CanThrow();
+						column_map[MappableColumnBinding(
+						    ColumnBinding(projection->table_index, ProjectionIndex(position)))] = std::move(column);
 					}
-					auto column = MakeDedupedColumn(projection->table_index, "_order_input", "", names, position);
-					project.cte_column_names.push_back(column->ToUniqueColumnName());
-					project.expressions.push_back(sql);
-					project.can_throw |= argument->CanThrow();
-					column_map[MappableColumnBinding(
-					    ColumnBinding(projection->table_index, ProjectionIndex(position)))] = std::move(column);
+					restored_input = make_uniq<BoundColumnRefExpression>(
+					    argument->GetReturnType(), ColumnBinding(projection->table_index, ProjectionIndex(position)));
 				}
-				restored_input = make_uniq<BoundColumnRefExpression>(
-				    argument->GetReturnType(), ColumnBinding(projection->table_index, ProjectionIndex(position)));
 				restored_orders.resize(orders->orders.size());
 			}
-			restored_orders[index] = ExpressionIterator::ReplaceExpression(definition, *argument, *restored_input);
+			restored_orders[index] =
+			    ExpressionIterator::ReplaceExpression(*definition, *expanded_argument, *restored_input);
 		}
 		return restored_input;
 	}
@@ -2028,15 +2059,21 @@ private:
 					if (!op->children.empty()) {
 						RegisterChildBindingFallbacks(*c, op->children[0]->GetColumnBindings());
 					}
-					string child_sql =
-					    ExpressionToAliasedString(child_index == 0 && restored_input ? restored_input : c);
+					const auto &argument = child_index == 0 && restored_input ? restored_input : c;
+					string child_sql = ExpressionToAliasedString(argument);
 					const auto &logical_arguments = ba.Function().GetLogicalArguments();
+					string collation;
 					if (child_index < logical_arguments.size() &&
 					    logical_arguments[child_index].id() == LogicalTypeId::VARCHAR) {
-						const string &collation = StringType::GetCollation(logical_arguments[child_index]);
-						if (!collation.empty()) {
-							child_sql = "(" + child_sql + ") COLLATE " + SQLIdentifier(collation);
-						}
+						collation = StringType::GetCollation(logical_arguments[child_index]);
+					}
+					if (collation.empty() && dialect == SqlDialect::DUCKDB && ba.IsDistinct() &&
+					    argument->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+					    argument->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+						collation = StringType::GetCollation(argument->GetReturnType());
+					}
+					if (!collation.empty()) {
+						child_sql = "(" + child_sql + ") COLLATE " + SQLIdentifier(collation);
 					}
 					child_exprs.push_back(std::move(child_sql));
 				}
