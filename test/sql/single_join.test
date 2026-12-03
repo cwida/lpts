@@ -28,3 +28,59 @@ INSERT INTO single_join_customer VALUES (100, 'alice'), (200, 'bob'), (300, 'car
 # Correlated scalar subquery in a JOIN predicate plans as JoinType::SINGLE.
 statement ok
 SELECT l.partkey, c.name FROM single_join_lineitem l JOIN single_join_customer c ON c.custkey = (SELECT o.custkey FROM single_join_orders o WHERE o.orderkey = l.orderkey) ORDER BY l.partkey;
+
+# DuckDB 2.0.0 places the scalar subquery on the preserved side and evaluates
+# it even when the subsequent filter leaves no rows. Later versions place it
+# on the other side. Keep a single scalar row in the initial 2.0.0 scenario.
+statement ok
+DELETE FROM single_join_customer
+WHERE starts_with(version(), 'v2.0.0') AND custkey <> 100;
+
+query II
+SELECT l.partkey, o.custkey
+FROM single_join_lineitem l LEFT JOIN single_join_orders o
+  ON o.custkey = (SELECT c.custkey FROM single_join_customer c)
+WHERE l.partkey > 1000;
+----
+
+statement ok
+SET VARIABLE guarded_join_sql = (
+  SELECT sql FROM lpts_query('SELECT l.partkey, o.custkey
+    FROM single_join_lineitem l LEFT JOIN single_join_orders o
+      ON o.custkey = (SELECT c.custkey FROM single_join_customer c)
+    WHERE l.partkey > 1000')
+);
+
+# Only plans with the scalar check on the join's dependent side need the guard.
+query I
+SELECT contains(getvariable('guarded_join_sql'), 'CASE WHEN EXISTS') =
+       NOT starts_with(version(), 'v2.0.0');
+----
+true
+
+statement ok
+SET lpts_check=false;
+
+query II
+SELECT * FROM query(getvariable('guarded_join_sql'));
+----
+
+statement ok
+INSERT INTO single_join_lineitem VALUES (40, 1001);
+
+statement ok
+INSERT INTO single_join_customer
+SELECT 200, 'bob' WHERE starts_with(version(), 'v2.0.0');
+
+statement error
+SELECT * FROM query(getvariable('guarded_join_sql'));
+----
+More than one row returned by a subquery used as an expression
+
+statement ok
+DELETE FROM single_join_customer WHERE custkey <> 100;
+
+query II
+SELECT * FROM query(getvariable('guarded_join_sql'));
+----
+1001	100

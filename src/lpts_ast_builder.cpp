@@ -349,6 +349,119 @@ private:
 
 	LptsExpressionRenderer expression_renderer;
 
+	string scalar_join_input_guard;
+	unordered_set<const LogicalOperator *> guarded_join_inputs;
+
+	void PrepareScalarJoinInputGuard(const LogicalOperator &root) {
+		if (!IsDuckDBDialect(dialect)) {
+			return;
+		}
+
+		// Follow the mandatory left input of the query's joins. A predicate on
+		// that source is a necessary condition for reaching the join subqueries.
+		vector<Expression *> filters;
+		vector<const LogicalOperator *> join_inputs;
+		bool preserves_left_input = false;
+		auto *node = &root;
+		while (node->type != LogicalOperatorType::LOGICAL_GET) {
+			switch (node->type) {
+			case LogicalOperatorType::LOGICAL_FILTER:
+				if (join_inputs.empty()) {
+					for (const auto &expr : node->Cast<LogicalFilter>().expressions) {
+						filters.push_back(expr.get());
+					}
+				}
+				break;
+			case LogicalOperatorType::LOGICAL_PROJECTION:
+			case LogicalOperatorType::LOGICAL_ORDER_BY:
+			case LogicalOperatorType::LOGICAL_LIMIT:
+			case LogicalOperatorType::LOGICAL_TOP_N:
+			case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+				break;
+			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			case LogicalOperatorType::LOGICAL_ANY_JOIN: {
+				const auto type = node->Cast<LogicalJoin>().join_type;
+				if (filters.empty() || (type != JoinType::INNER && type != JoinType::LEFT)) {
+					return;
+				}
+				preserves_left_input |= type == JoinType::LEFT;
+				join_inputs.push_back(node->children[1].get());
+				break;
+			}
+			default:
+				return;
+			}
+			node = node->children[0].get();
+		}
+		if (!preserves_left_input || filters.empty()) {
+			return;
+		}
+		const auto &scan = node->Cast<LogicalGet>();
+		auto table = scan.GetTable();
+		if (!table || table->ParentCatalog().GetCatalogType() != "duckdb") {
+			return;
+		}
+
+		LptsExpressionRenderer predicate_renderer(context, dialect, [&](const ColumnBinding &binding, const char *) {
+			return SQLQuotedIdentifier::ToString(scan.GetColumnName(scan.GetColumnIndex(binding)));
+		});
+		vector<string> conditions;
+		for (auto *filter : filters) {
+			if (filter->IsVolatile() || filter->CanThrow()) {
+				continue;
+			}
+			vector<ColumnBinding> refs;
+			CollectColumnRefs(*filter, refs);
+			if (refs.empty() || !std::all_of(refs.begin(), refs.end(), [&](const ColumnBinding &binding) {
+				    if (binding.table_index != scan.table_index) {
+					    return false;
+				    }
+				    const auto &column = scan.GetColumnIndex(binding);
+				    return !column.IsVirtualColumn() && !column.IsPushdownExtract();
+			    })) {
+				continue;
+			}
+			conditions.push_back("(" + predicate_renderer.ExpressionToAliasedString(*filter) + ")");
+		}
+		if (conditions.empty()) {
+			return;
+		}
+		auto catalog = table->ParentCatalog().GetName().GetIdentifierName();
+		auto schema = IdentifiersToStrings(table->schema.GetSchemaPath());
+		ApplyOutputQualificationOverrides(catalog, schema);
+		scalar_join_input_guard = "EXISTS (SELECT 1 FROM " +
+		                          DialectQualifiedTableName(catalog, schema, table->name.GetIdentifierName(), dialect) +
+		                          " WHERE " + VecToSeparatedList(conditions, " AND ") + ")";
+		guarded_join_inputs.insert(join_inputs.begin(), join_inputs.end());
+	}
+
+	static bool IsScalarSubqueryCardinalityCheck(const Expression &expression, const LogicalOperator &input) {
+		if (expression.GetExpressionClass() != ExpressionClass::BOUND_CASE ||
+		    input.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return false;
+		}
+		const auto &aggregate = input.Cast<LogicalAggregate>();
+		const auto &checks = expression.Cast<BoundCaseExpression>().CaseChecks();
+		if (!aggregate.groups.empty() || aggregate.expressions.size() != 2 || checks.size() != 1 ||
+		    checks[0].then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		const auto &value = expression.Cast<BoundCaseExpression>().Else();
+		if (value.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    value.Cast<BoundColumnRefExpression>().Binding().table_index != aggregate.aggregate_index) {
+			return false;
+		}
+		const auto &error = checks[0].then_expr->Cast<BoundFunctionExpression>();
+		if (error.Function().GetName() != "error" || error.GetChildren().size() != 1 ||
+		    error.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+			return false;
+		}
+		const auto &message = error.GetChildren()[0]->Cast<BoundConstantExpression>().GetValue();
+		return !message.IsNull() && message.type().id() == LogicalTypeId::VARCHAR &&
+		       StringUtil::StartsWith(StringValue::Get(message),
+		                              "More than one row returned by a subquery used as an expression");
+	}
+
 	/// Cache: DuckLake catalog name → current snapshot_id.
 	/// Populated lazily on first DuckLake scan per catalog.
 	unordered_map<string, idx_t> ducklake_current_snapshots;
@@ -1101,7 +1214,7 @@ private:
 	}
 
 	unique_ptr<AstNode> BuildNode(unique_ptr<LogicalOperator> &op, bool is_root,
-	                              const vector<unique_ptr<AstNode>> &child_nodes) {
+	                              const vector<unique_ptr<AstNode>> &child_nodes, bool guard_scalar_subqueries) {
 		switch (op->type) {
 		//----------------------------------------------------------------------
 		case LogicalOperatorType::LOGICAL_GET: {
@@ -1710,6 +1823,12 @@ private:
 						RegisterChildBindingFallbacks(*expr, proj);
 					}
 					string expr_str = ExpressionToAliasedString(expr);
+					if (guard_scalar_subqueries && IsScalarSubqueryCardinalityCheck(*expr, *op->children[0])) {
+						// Keep the native scalar error when the outer input can reach this join.
+						// Generated CTEs can otherwise evaluate this side before discovering empty input.
+						LPTS_DEBUG_PRINT("[LPTS-AST] Guarding scalar subquery cardinality check");
+						expr_str = "CASE WHEN " + scalar_join_input_guard + " THEN " + expr_str + " END";
+					}
 					expressions.emplace_back(expr_str);
 					// A real user alias (paren-free; DuckDB auto-aliases with the rendered expression,
 					// which contains '(') gets t{index}_alias; otherwise an invented t{index}_scalar_Y.
@@ -2847,19 +2966,21 @@ private:
 	// Bottom-up: process all children first, attach them to the current node,
 	// then create the current node.
 	//--------------------------------------------------------------------------
-	unique_ptr<AstNode> RecursiveTraversal(unique_ptr<LogicalOperator> &op, bool is_root = false) {
+	unique_ptr<AstNode> RecursiveTraversal(unique_ptr<LogicalOperator> &op, bool is_root = false,
+	                                       bool guard_scalar_subqueries = false) {
+		guard_scalar_subqueries |= guarded_join_inputs.count(op.get()) != 0;
 		// 1. Recurse into children first (post-order).
 		vector<unique_ptr<AstNode>> child_nodes;
 		if (IsSetOperationType(op->type) && op->children.size() >= 2) {
 			// Set operations: scope column_map to prevent sibling children from overwriting
 			// each other's entries when subtrees share table indices.
-			child_nodes.push_back(RecursiveTraversal(op->children[0]));
+			child_nodes.push_back(RecursiveTraversal(op->children[0], false, guard_scalar_subqueries));
 			// Save the lhs-visible bindings, then replay each sibling under that same scope so one branch
 			// cannot leak its table-index mappings into another or into the parent set-op output.
 			ColumnMap saved_map = CloneColumnMap(column_map);
 			for (size_t ci = 1; ci < op->children.size(); ci++) {
 				column_map = CloneColumnMap(saved_map);
-				child_nodes.push_back(RecursiveTraversal(op->children[ci]));
+				child_nodes.push_back(RecursiveTraversal(op->children[ci], false, guard_scalar_subqueries));
 			}
 			column_map = std::move(saved_map);
 		} else if (op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
@@ -2873,15 +2994,15 @@ private:
 			const idx_t inner_idx = dj.delim_flipped ? 0 : 1;
 
 			child_nodes.resize(2);
-			child_nodes[0] = RecursiveTraversal(op->children[outer_idx]);
+			child_nodes[0] = RecursiveTraversal(op->children[outer_idx], false, guard_scalar_subqueries);
 			PreregisterDelimGetColumns(op->children[inner_idx].get(), dj.duplicate_eliminated_columns);
-			child_nodes[1] = RecursiveTraversal(op->children[inner_idx]);
+			child_nodes[1] = RecursiveTraversal(op->children[inner_idx], false, guard_scalar_subqueries);
 		} else if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 			const LogicalMaterializedCTE &mat_cte = op->Cast<LogicalMaterializedCTE>();
 			child_nodes.resize(2);
 			child_nodes[0] = RecursiveTraversal(op->children[0]);
 			materialized_cte_body_column_names[mat_cte.table_index] = child_nodes[0]->OutputColumnNames();
-			child_nodes[1] = RecursiveTraversal(op->children[1]);
+			child_nodes[1] = RecursiveTraversal(op->children[1], false, guard_scalar_subqueries);
 		} else if (op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
 			const LogicalRecursiveCTE &rec_cte = op->Cast<LogicalRecursiveCTE>();
 			// `WITH RECURSIVE cte(...) USING KEY (...)` keeps only the latest row per key across iterations —
@@ -2928,7 +3049,7 @@ private:
 			return std::move(rec_node);
 		} else {
 			for (auto &child : op->children) {
-				child_nodes.push_back(RecursiveTraversal(child, false));
+				child_nodes.push_back(RecursiveTraversal(child, false, guard_scalar_subqueries));
 			}
 		}
 		// Preserve child bindings that this aggregate references before BuildNode remaps
@@ -2936,7 +3057,7 @@ private:
 		EnsureAggregateChildReferencedBindings(*op, child_nodes);
 		EnsureProjectionChildReferencedBindings(*op, child_nodes);
 		// 2. Build this node (column_map is now populated by children).
-		unique_ptr<AstNode> node = BuildNode(op, is_root, child_nodes);
+		unique_ptr<AstNode> node = BuildNode(op, is_root, child_nodes, guard_scalar_subqueries);
 		// A nullptr return means this node should be skipped (e.g. compressed
 		// materialization projection). Pass through the single child directly.
 		if (!node) {
@@ -2995,6 +3116,7 @@ public:
 	unique_ptr<AstNode> Build(unique_ptr<LogicalOperator> &plan) {
 		MarkAggregateReferencedBindings(plan.get());
 		MarkProjectionReferencedBindings(plan.get());
+		PrepareScalarJoinInputGuard(*plan);
 		return RecursiveTraversal(plan, true);
 	}
 };
