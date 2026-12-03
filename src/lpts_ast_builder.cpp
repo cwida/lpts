@@ -1036,7 +1036,8 @@ private:
 		    !BoundCastExpression::IsTryCast(bound_argument.Cast<BoundFunctionExpression>())) {
 			// The binder checks DISTINCT ordering before coercing string_agg's value to VARCHAR.
 			// Stop at the full cast if the user wrote it in their sort expression.
-			const auto &source = BoundCastExpression::Child(bound_argument.Cast<BoundFunctionExpression>());
+			const auto &source =
+			    projected_expression(BoundCastExpression::Child(bound_argument.Cast<BoundFunctionExpression>()));
 			const Expression *source_reference = nullptr;
 			std::function<void(const Expression &)> find_source = [&](const Expression &expression) {
 				const auto &resolved = projected_expression(expression);
