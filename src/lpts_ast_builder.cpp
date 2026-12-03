@@ -1006,7 +1006,101 @@ private:
 	// Returns nullptr for nodes that should be skipped (e.g. compressed
 	// materialization projections).
 	//--------------------------------------------------------------------------
-	unique_ptr<AstNode> BuildNode(unique_ptr<LogicalOperator> &op, bool is_root) {
+	unique_ptr<Expression> RestoreDistinctOrderInput(const BoundAggregateExpression &aggregate, const string &name,
+	                                                 const LogicalOperator &input, AstNode &input_ast,
+	                                                 vector<unique_ptr<Expression>> &restored_orders) {
+		const auto &orders = aggregate.GetOrderBys();
+		const auto &args = aggregate.GetChildren();
+		if (dialect != SqlDialect::DUCKDB || !aggregate.IsDistinct() || !orders || args.empty() ||
+		    (name != "string_agg" && args.size() != 1)) {
+			return nullptr;
+		}
+		const auto *projection =
+		    input.type == LogicalOperatorType::LOGICAL_PROJECTION && input_ast.NodeType() == "Project"
+		        ? &input.Cast<LogicalProjection>()
+		        : nullptr;
+		auto projected_expression = [&](const Expression &expression) -> const Expression & {
+			if (projection && expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				const auto &binding = expression.Cast<BoundColumnRefExpression>().Binding();
+				if (binding.table_index == projection->table_index &&
+				    binding.column_index.GetIndex() < projection->expressions.size()) {
+					return *projection->expressions[binding.column_index.GetIndex()];
+				}
+			}
+			return expression;
+		};
+
+		const auto &bound_argument = projected_expression(*args[0]);
+		const auto *argument = &bound_argument;
+		if (name == "string_agg" && BoundCastExpression::IsCast(bound_argument) &&
+		    !BoundCastExpression::IsTryCast(bound_argument.Cast<BoundFunctionExpression>())) {
+			// The binder checks DISTINCT ordering before coercing string_agg's value to VARCHAR.
+			// Stop at the full cast if the user wrote it in their sort expression.
+			const auto &source = BoundCastExpression::Child(bound_argument.Cast<BoundFunctionExpression>());
+			const Expression *source_reference = nullptr;
+			std::function<void(const Expression &)> find_source = [&](const Expression &expression) {
+				const auto &resolved = projected_expression(expression);
+				if (source_reference || bound_argument.Equals(resolved)) {
+					return;
+				}
+				if (source.Equals(resolved)) {
+					source_reference = &expression;
+				} else {
+					ExpressionIterator::EnumerateChildren(resolved, find_source);
+				}
+			};
+			for (const auto &order : orders->orders) {
+				find_source(*order.expression);
+				if (source_reference) {
+					argument = &source;
+					if (!projection) {
+						return source_reference->Copy();
+					}
+					break;
+				}
+			}
+		}
+		if (!projection) {
+			return nullptr;
+		}
+
+		// Common-subexpression extraction can turn a dependent sort expression into an
+		// unrelated column reference. Reconstruct the dependency within the aggregate's SQL scope.
+		unique_ptr<Expression> restored_input;
+		for (idx_t index = 0; index < orders->orders.size(); index++) {
+			const auto &order = *orders->orders[index].expression;
+			const auto &definition = projected_expression(order);
+			if (argument == &bound_argument && (&definition == &order || order.Equals(*args[0]))) {
+				continue;
+			}
+			if (!restored_input) {
+				auto &project = static_cast<AstProjectNode &>(input_ast);
+				const auto sql = expression_renderer.ExpressionToAliasedString(*argument);
+				auto match = std::find(project.expressions.begin(), project.expressions.end(), sql);
+				idx_t position = match - project.expressions.begin();
+				if (match == project.expressions.end()) {
+					CaseInsensitiveNameSet names;
+					for (const auto &column : project.cte_column_names) {
+						names.insert(column);
+					}
+					auto column = MakeDedupedColumn(projection->table_index, "_order_input", "", names, position);
+					project.cte_column_names.push_back(column->ToUniqueColumnName());
+					project.expressions.push_back(sql);
+					project.can_throw |= argument->CanThrow();
+					column_map[MappableColumnBinding(
+					    ColumnBinding(projection->table_index, ProjectionIndex(position)))] = std::move(column);
+				}
+				restored_input = make_uniq<BoundColumnRefExpression>(
+				    argument->GetReturnType(), ColumnBinding(projection->table_index, ProjectionIndex(position)));
+				restored_orders.resize(orders->orders.size());
+			}
+			restored_orders[index] = ExpressionIterator::ReplaceExpression(definition, *argument, *restored_input);
+		}
+		return restored_input;
+	}
+
+	unique_ptr<AstNode> BuildNode(unique_ptr<LogicalOperator> &op, bool is_root,
+	                              const vector<unique_ptr<AstNode>> &child_nodes) {
 		switch (op->type) {
 		//----------------------------------------------------------------------
 		case LogicalOperatorType::LOGICAL_GET: {
@@ -1805,55 +1899,17 @@ private:
 				if (ba.IsDistinct()) {
 					agg_str << "DISTINCT ";
 				}
-				// DuckDB binds DISTINCT ordering before coercing string_agg's value to VARCHAR.
-				// A repeated cast can also be factored out into the aggregate's input projection.
-				const Expression *string_agg_value = nullptr;
-				const Expression *variant_order = nullptr;
-				if (dialect == SqlDialect::DUCKDB && agg_name == "string_agg" && ba.IsDistinct() && ba.GetOrderBys() &&
-				    !ba.GetChildren().empty()) {
-					const auto &input = *op->children[0];
-					auto projected_expression = [&](const Expression &expression) -> const Expression & {
-						if (input.type == LogicalOperatorType::LOGICAL_PROJECTION &&
-						    expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-							const auto &projection = input.Cast<LogicalProjection>();
-							const auto &binding = expression.Cast<BoundColumnRefExpression>().Binding();
-							if (binding.table_index == projection.table_index &&
-							    binding.column_index.GetIndex() < projection.expressions.size()) {
-								return *projection.expressions[binding.column_index.GetIndex()];
-							}
-						}
-						return expression;
-					};
-					const auto &value = projected_expression(*ba.GetChildren()[0]);
-					if (BoundCastExpression::IsCast(value) &&
-					    !BoundCastExpression::IsTryCast(value.Cast<BoundFunctionExpression>())) {
-						const auto &uncast = BoundCastExpression::Child(value.Cast<BoundFunctionExpression>());
-						for (const auto &order : ba.GetOrderBys()->orders) {
-							const auto *key = order.expression.get();
-							if (uncast.GetReturnType().id() == LogicalTypeId::VARIANT &&
-							    key->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-								const auto &function = key->Cast<BoundFunctionExpression>();
-								if (function.Function().GetName() == "variant_comparator" &&
-								    function.GetChildren().size() == 1) {
-									key = function.GetChildren()[0].get();
-								}
-							}
-							if (uncast.Equals(projected_expression(*key))) {
-								string_agg_value = key;
-								variant_order = key == order.expression.get() ? nullptr : order.expression.get();
-								break;
-							}
-						}
-					}
-				}
+				vector<unique_ptr<Expression>> restored_orders;
+				auto restored_input =
+				    RestoreDistinctOrderInput(ba, agg_name, *op->children[0], *child_nodes[0], restored_orders);
 				vector<string> child_exprs;
 				for (idx_t child_index = 0; child_index < ba.GetChildren().size(); child_index++) {
 					const auto &c = ba.GetChildren()[child_index];
 					if (!op->children.empty()) {
 						RegisterChildBindingFallbacks(*c, op->children[0]->GetColumnBindings());
 					}
-					string child_sql = expression_renderer.ExpressionToAliasedString(
-					    child_index == 0 && string_agg_value ? *string_agg_value : *c);
+					string child_sql =
+					    ExpressionToAliasedString(child_index == 0 && restored_input ? restored_input : c);
 					const auto &logical_arguments = ba.Function().GetLogicalArguments();
 					if (child_index < logical_arguments.size() &&
 					    logical_arguments[child_index].id() == LogicalTypeId::VARCHAR) {
@@ -1918,7 +1974,8 @@ private:
 				    agg_name != "count_star" && agg_name != "min" && agg_name != "max" && agg_name != "avg" &&
 				    !IsQuantileAggregate(agg_name)) {
 					bool emitted_order = false;
-					for (const auto &ob : ba.GetOrderBys()->orders) {
+					for (idx_t order_index = 0; order_index < ba.GetOrderBys()->orders.size(); order_index++) {
+						const auto &ob = ba.GetOrderBys()->orders[order_index];
 						if (LptsExpressionRenderer::IsRemovableConstantOrderKey(ob)) {
 							continue;
 						}
@@ -1930,8 +1987,10 @@ private:
 						} else {
 							agg_str << ", ";
 						}
-						agg_str << expression_renderer.ExpressionToAliasedString(
-						    ob.expression.get() == variant_order ? *string_agg_value : *ob.expression);
+						const auto &key = !restored_orders.empty() && restored_orders[order_index]
+						                      ? restored_orders[order_index]
+						                      : ob.expression;
+						agg_str << ExpressionToAliasedString(key);
 						if (ob.type == OrderType::DESCENDING) {
 							agg_str << " DESC";
 						} else if (ob.type == OrderType::ASCENDING) {
@@ -2876,7 +2935,7 @@ private:
 		EnsureAggregateChildReferencedBindings(*op, child_nodes);
 		EnsureProjectionChildReferencedBindings(*op, child_nodes);
 		// 2. Build this node (column_map is now populated by children).
-		unique_ptr<AstNode> node = BuildNode(op, is_root);
+		unique_ptr<AstNode> node = BuildNode(op, is_root, child_nodes);
 		// A nullptr return means this node should be skipped (e.g. compressed
 		// materialization projection). Pass through the single child directly.
 		if (!node) {

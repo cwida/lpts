@@ -1870,8 +1870,19 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 					           func_expr.GetChildren()[i]->GetAlias().GetIdentifierName().find('(') == string::npos) {
 						expr_str << "\"" << func_expr.GetChildren()[i]->GetAlias().GetIdentifierName() << "\" := ";
 					}
-					const auto &child = *func_expr.GetChildren()[i];
+					const auto *argument = func_expr.GetChildren()[i].get();
 					const auto &return_type = func_expr.GetReturnType();
+					if (IsDuckDBDialect(dialect) && func_name == "equi_width_bins" && i == 1 &&
+					    return_type.id() == LogicalTypeId::LIST && BoundCastExpression::IsCast(*argument)) {
+						const auto &cast = argument->Cast<BoundFunctionExpression>();
+						const auto &source = BoundCastExpression::Child(cast);
+						if (!BoundCastExpression::IsTryCast(cast) &&
+						    source.GetReturnType().EqualsIncludingCollation(ListType::GetChildType(return_type))) {
+							// The binder derives the output from MAX's type before coercing bounds for execution.
+							argument = &source;
+						}
+					}
+					const auto &child = *argument;
 					string converted_date_format;
 					if (IsDuckDBDialect(dialect) && is_struct_pack &&
 					    child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
@@ -1880,28 +1891,19 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 					    !StringType::GetCollation(StructType::GetChildType(return_type, i)).empty()) {
 						expr_str << "(" << ExpressionToAliasedString(child) << ") COLLATE "
 						         << SQLIdentifier(StringType::GetCollation(StructType::GetChildType(return_type, i)));
-					} else if (IsDuckDBDialect(dialect) && func_name == "equi_width_bins" && i < 2 &&
-					           return_type.id() == LogicalTypeId::LIST &&
-					           ListType::GetChildType(return_type).id() == LogicalTypeId::DATE &&
-					           BoundCastExpression::IsCast(child) &&
-					           BoundCastExpression::Child(child.Cast<BoundFunctionExpression>()).GetReturnType().id() ==
-					               LogicalTypeId::DATE) {
-						// Binding derives the bins' type before coercing bounds for execution.
-						expr_str << ExpressionToAliasedString(
-						    BoundCastExpression::Child(child.Cast<BoundFunctionExpression>()));
 					} else if (i == 1 && IsDateFormatFunction(func_expr.Function().GetName().GetIdentifierName()) &&
 					           TryRenderConvertedDateFormat(func_expr.GetChildren()[i], dialect,
 					                                        converted_date_format)) {
 						expr_str << converted_date_format;
 					} else if (func_name == "equi_width_bins" &&
-					           func_expr.GetChildren()[i]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-					           func_expr.GetChildren()[i]->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+					           child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+					           child.GetReturnType().id() == LogicalTypeId::VARCHAR) {
 						// equi_width_bins is overloaded on VARCHAR vs numeric/timestamp; a bare string
 						// literal re-binds as STRING_LITERAL (castable to all) — "could not choose a best
 						// candidate". Pin the VARCHAR overload with an explicit cast.
-						expr_str << "CAST(" << ExpressionToAliasedString(func_expr.GetChildren()[i]) << " AS VARCHAR)";
+						expr_str << "CAST(" << ExpressionToAliasedString(child) << " AS VARCHAR)";
 					} else {
-						expr_str << ExpressionToAliasedString(func_expr.GetChildren()[i]);
+						expr_str << ExpressionToAliasedString(child);
 					}
 				}
 				if (!lambda_text.empty() && lambda_arg_pos >= child_count) {

@@ -217,3 +217,10 @@ query I
 SELECT equi_width_bins(min(d), max(d), 2, false) FROM bin_dates;
 ----
 [2024-01-03, 2024-01-05]
+
+query II
+SELECT equi_width_bins(min(d::TIMESTAMP_MS), max(d::TIMESTAMP_MS), 2, false),
+       equi_width_bins(min(k), max(k), 2, false)
+FROM (SELECT d, CASE WHEN d = DATE '2024-01-01' THEN 1::UBIGINT ELSE 10::UBIGINT END k FROM bin_dates);
+----
+['2024-01-03 00:00:00', '2024-01-05 00:00:00']	[6, 10]

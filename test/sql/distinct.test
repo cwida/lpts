@@ -234,3 +234,26 @@ SELECT string_agg(DISTINCT v, ',' ORDER BY v),
 FROM distinct_variant_order;
 ----
 2,10	[10, 2]
+
+# A sort expression can depend on the input without being the input itself.
+query II
+SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
+       string_agg(DISTINCT i::VARCHAR, ',' ORDER BY upper(i::VARCHAR))
+FROM (VALUES (-10), (2), (-10)) t(i);
+----
+2,-10	-10,2
+
+# Both the cast and the sort key can be shared projection outputs.
+foreach merged true false
+
+statement ok
+SET lpts_merge_pipeline = {merged};
+
+query II
+SELECT string_agg(DISTINCT i, ',' ORDER BY abs(i)),
+       string_agg(DISTINCT i, '.' ORDER BY abs(i))
+FROM (VALUES (-10), (2), (-10)) t(i);
+----
+2,-10	2.-10
+
+endloop

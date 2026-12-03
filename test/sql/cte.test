@@ -384,7 +384,7 @@ LPTS_UNSUPPORTED_RECURSIVE_CTE
 foreach rows 0 3
 
 query I
-SELECT count(*) FROM (SELECT 1 FROM range(${rows}) HAVING true);
+SELECT count(*) FROM (SELECT 1 FROM range({rows}) HAVING true);
 ----
 1
 
