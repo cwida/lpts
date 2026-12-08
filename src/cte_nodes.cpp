@@ -863,21 +863,20 @@ string UnionNode::ToQuery(SqlDialect dialect) {
 	// extra projected column) must select only the first arity-many columns — `SELECT *` would make the
 	// two sides' column counts differ.
 	const size_t arity = cte_column_list.size();
-	auto branch_select = [&](const vector<string> &branch_cols) {
-		if (arity > 0 && branch_cols.size() > arity) {
-			vector<string> first_cols(branch_cols.begin(), branch_cols.begin() + arity);
-			return "SELECT " + VecToSeparatedList(first_cols) + " FROM ";
-		}
-		return string("SELECT * FROM ");
-	};
 	std::ostringstream union_str;
-	union_str << branch_select(left_columns) << left_cte_name;
-	if (is_union_all) {
-		union_str << " UNION ALL ";
-	} else {
-		union_str << " UNION ";
+	for (size_t i = 0; i < branches.size(); i++) {
+		if (i > 0) {
+			union_str << (is_union_all ? " UNION ALL " : " UNION ");
+		}
+		const auto &branch = branches[i];
+		if (arity > 0 && branch.columns.size() > arity) {
+			vector<string> first_cols(branch.columns.begin(), branch.columns.begin() + arity);
+			union_str << "SELECT " << VecToSeparatedList(first_cols) << " FROM ";
+		} else {
+			union_str << "SELECT * FROM ";
+		}
+		union_str << branch.cte_name;
 	}
-	union_str << branch_select(right_columns) << right_cte_name;
 	return union_str.str();
 }
 

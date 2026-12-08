@@ -132,7 +132,7 @@ SELECT id FROM users UNION ALL SELECT id FROM staff UNION ALL SELECT id FROM ord
 statement ok
 SELECT u.id, u.name FROM users u INNER JOIN orders o ON u.id = o.user_id UNION ALL SELECT s.id, s.dept FROM staff s INNER JOIN orders o ON s.id = o.user_id;
 
-# 3-way UNION ALL (N-ary, tests chaining in AstFlattener)
+# 3-way UNION ALL
 statement ok
 SELECT id FROM users UNION ALL SELECT id FROM staff UNION ALL SELECT user_id FROM orders;
 
@@ -145,6 +145,39 @@ INSERT INTO extra VALUES (99);
 
 statement ok
 SELECT id FROM users UNION ALL SELECT id FROM staff UNION ALL SELECT user_id FROM orders UNION ALL SELECT val FROM extra;
+
+# 56 arms must remain in one UNION ALL CTE rather than form a chain.
+query II
+SELECT length(regexp_extract_all(sql, 't[0-9]+_union\s*\(')),
+       length(regexp_extract_all(sql, 'UNION ALL'))
+FROM lpts_query('SELECT id, name FROM users' || repeat(' UNION ALL SELECT id, dept FROM staff', 55));
+----
+1	55
+
+# Each arm selects by position, truncates any hidden sort key, and retains its bound casts.
+query RT rowsort
+(SELECT id::SMALLINT AS result_id, name AS label FROM users ORDER BY length(name), id DESC LIMIT 1)
+UNION ALL
+SELECT user_id::DOUBLE, 'order' FROM orders WHERE id = 1
+UNION ALL
+(SELECT id::BIGINT, dept FROM staff ORDER BY salary + 1 LIMIT 1);
+----
+1.0	eng
+1.0	order
+2.0	Bob
+
+# The inner UNION removes duplicates before its DOUBLE output is coerced by the outer union.
+query T rowsort
+WITH vals AS MATERIALIZED (SELECT id FROM users WHERE id = 1)
+(SELECT id AS v FROM vals UNION SELECT id::DOUBLE FROM vals)
+UNION ALL
+SELECT '1.0'
+UNION ALL
+SELECT id::VARCHAR FROM vals;
+----
+1
+1.0
+1.0
 
 # --- N-ary UNION ALL with a downstream join/projection keeps each sibling under the lhs scope. ---
 statement ok
@@ -179,7 +212,7 @@ ORDER BY 1, 2, 3;
 99	ninety-nine	extra
 
 # --- OpenIVM join-delta UNION terms carry eleven visible machine-status columns,
-# followed by a duplicated hidden left key and multiplicity. A left-deep UNION
+# followed by a duplicated hidden left key and multiplicity. The UNION
 # must preserve and bind all thirteen positions, including the hidden key. ---
 statement ok
 CREATE TABLE machine_status_terms (
@@ -233,10 +266,6 @@ ORDER BY event_time;
 30	arm-3	11	12	13	14	15	false	false	true	32	arm-3	1
 
 # --- N-ary UNION with aggregate on top (regression) ---
-# The AstFlattener splits N-ary UNION into left-deep binary UNIONs and appends
-# intermediate CTEs to cte_nodes. Parent operators must reference each child
-# CTE by NAME — not by cte_nodes[child->idx] — because the intermediate insertion
-# breaks the idx==vector-position invariant.
 statement ok
 SELECT COUNT(*) FROM (SELECT id FROM users UNION ALL SELECT id FROM staff UNION ALL SELECT user_id FROM orders) t;
 

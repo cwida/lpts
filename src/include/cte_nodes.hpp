@@ -345,25 +345,22 @@ public:
 };
 
 class UnionNode : public CteNode {
-	// Attributes.
-	string left_cte_name;
-	string right_cte_name;
-	const bool is_union_all; // Whether to use "UNION ALL" or just "UNION".
 public:
-	/// The children's own column lists. A union input can expose MORE columns than the union's arity
-	/// (e.g. an inner `ORDER BY a+1` keeps its order key as an extra projected column) — the branch then
-	/// selects only the first arity-many columns instead of `*`. Empty ⇒ render `SELECT *`.
-	vector<string> left_columns;
-	vector<string> right_columns;
+	struct Branch {
+		string cte_name;
+		vector<string> columns;
+	};
+
+private:
+	vector<Branch> branches;
+	const bool is_union_all;
+
+public:
 	~UnionNode() override = default;
-	// Constructor.
-	UnionNode(const size_t index, vector<string> cte_column_names, string _left_cte_name, string _right_cte_name,
-	          const bool union_all)
+	UnionNode(const size_t index, vector<string> cte_column_names, vector<Branch> branches, const bool union_all)
 	    : CteNode(index, "t" + std::to_string(index) + "_union", std::move(cte_column_names)),
-	      left_cte_name(std::move(_left_cte_name)), right_cte_name(std::move(_right_cte_name)),
-	      is_union_all(union_all) {
+	      branches(std::move(branches)), is_union_all(union_all) {
 	}
-	// Functions.
 	string ToQuery(SqlDialect dialect) override;
 };
 

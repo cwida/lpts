@@ -1267,46 +1267,37 @@ private:
 
 		if (type == "Union") {
 			const AstUnionNode &u = static_cast<const AstUnionNode &>(ast_node);
-			if (children_names.size() == 2) {
-				auto union_node = make_uniq<UnionNode>(my_index, u.cte_column_names, children_names[0],
-				                                       children_names[1], u.is_union_all);
-				// Children can expose extra columns (e.g. an inner ORDER BY key) — the branch SELECTs
-				// only the union's arity (see UnionNode::ToQuery).
-				union_node->left_columns = children_column_lists[0];
-				union_node->right_columns = children_column_lists[1];
-				return union_node;
+			if (children_names.empty()) {
+				throw InternalException("LPTS UNION: missing input");
 			}
 			if (children_names.size() == 1) {
 				return make_uniq<ProjectNode>(my_index, u.cte_column_names, children_names[0], children_column_lists[0],
 				                              0);
 			}
-			// N-ary UNION: chain as left-deep binary UNIONs
-			// (A UNION B UNION C) → UNION(UNION(A, B), C)
-			string prev_cte_name = children_names[0];
-			vector<string> prev_columns = children_column_lists[0];
-			for (size_t ci = 1; ci < children_names.size(); ci++) {
-				const string &right_cte_name = children_names[ci];
-				if (ci < children_names.size() - 1) {
-					// Intermediate union — create a CTE and add to cte_nodes
-					size_t intermediate_index = node_count++;
-					auto intermediate = make_uniq<UnionNode>(intermediate_index, u.cte_column_names, prev_cte_name,
-					                                         right_cte_name, u.is_union_all);
-					intermediate->left_columns = prev_columns;
-					intermediate->right_columns = children_column_lists[ci];
-					prev_cte_name = intermediate->cte_name;
-					prev_columns = u.cte_column_names;
-					cte_nodes.push_back(std::move(intermediate));
-				} else {
-					// Final union — use the current my_index
-					auto final_union = make_uniq<UnionNode>(my_index, u.cte_column_names, prev_cte_name, right_cte_name,
-					                                        u.is_union_all);
-					final_union->left_columns = prev_columns;
-					final_union->right_columns = children_column_lists[ci];
-					return final_union;
+			auto take_branch = [&](size_t i) {
+				return UnionNode::Branch {std::move(children_names[i]), std::move(children_column_lists[i])};
+			};
+			if (u.is_union_all) {
+				// Keep the bound arms in one UNION ALL without absorbing any nested set operations.
+				LPTS_DEBUG_PRINT("[LPTS-CTE] Union: rendering " + std::to_string(children_names.size()) +
+				                 " UNION ALL arms in one CTE");
+				vector<UnionNode::Branch> branches;
+				branches.reserve(children_names.size());
+				for (size_t i = 0; i < children_names.size(); i++) {
+					branches.push_back(take_branch(i));
 				}
+				return make_uniq<UnionNode>(my_index, u.cte_column_names, std::move(branches), true);
 			}
-			// Shouldn't reach here, but just in case
-			throw InternalException("AstFlattener: empty UNION chain");
+			// Keep the existing DISTINCT UNION boundaries.
+			auto previous = take_branch(0);
+			for (size_t i = 1; i + 1 < children_names.size(); i++) {
+				vector<UnionNode::Branch> branches {std::move(previous), take_branch(i)};
+				auto intermediate = make_uniq<UnionNode>(node_count++, u.cte_column_names, std::move(branches), false);
+				previous = {intermediate->cte_name, u.cte_column_names};
+				cte_nodes.push_back(std::move(intermediate));
+			}
+			vector<UnionNode::Branch> branches {std::move(previous), take_branch(children_names.size() - 1)};
+			return make_uniq<UnionNode>(my_index, u.cte_column_names, std::move(branches), false);
 		}
 
 		if (type == "SetOperation") {
