@@ -344,7 +344,7 @@ string BuildReuseSignature(const CteNode &node, const string &body) {
 }
 
 template <class CALLBACK>
-void VisitIdentifierTokens(const string &sql, CALLBACK &&callback) {
+void VisitIdentifierTokenPositions(const string &sql, CALLBACK &&callback) {
 	for (idx_t i = 0; i < sql.size();) {
 		if (sql[i] == '\'' || sql[i] == '"') {
 			const char quote = sql[i++];
@@ -373,8 +373,112 @@ void VisitIdentifierTokens(const string &sql, CALLBACK &&callback) {
 			}
 			i++;
 		}
-		callback(sql.substr(start, i - start));
+		callback(sql.substr(start, i - start), start, i);
 	}
+}
+
+template <class CALLBACK>
+void VisitIdentifierTokens(const string &sql, CALLBACK &&callback) {
+	VisitIdentifierTokenPositions(sql, [&](const string &token, idx_t, idx_t) { callback(token); });
+}
+
+enum class CteReferenceKind : uint8_t { QUALIFIER, RELATION, OTHER };
+
+/// Classify an identifier occurrence: `name.col` qualifies a column, a name right after FROM or JOIN (or at the start
+/// of a FROM clause) reads the relation, and anything else (an alias, a column of the same name) is neither.
+CteReferenceKind ClassifyCteReference(const string &sql, idx_t start, idx_t end, bool starts_from_clause) {
+	idx_t next = end;
+	while (next < sql.size() && std::isspace(static_cast<unsigned char>(sql[next]))) {
+		next++;
+	}
+	if (next < sql.size() && sql[next] == '.') {
+		return CteReferenceKind::QUALIFIER;
+	}
+	idx_t word_end = start;
+	while (word_end > 0 && std::isspace(static_cast<unsigned char>(sql[word_end - 1]))) {
+		word_end--;
+	}
+	if (word_end == 0) {
+		return starts_from_clause ? CteReferenceKind::RELATION : CteReferenceKind::OTHER;
+	}
+	idx_t word_start = word_end;
+	while (word_start > 0 && std::isalpha(static_cast<unsigned char>(sql[word_start - 1]))) {
+		word_start--;
+	}
+	if (word_start > 0 && (std::isalnum(static_cast<unsigned char>(sql[word_start - 1])) ||
+	                       sql[word_start - 1] == '_' || sql[word_start - 1] == '"')) {
+		return CteReferenceKind::OTHER;
+	}
+	const string word = sql.substr(word_start, word_end - word_start);
+	return word == "FROM" || word == "JOIN" ? CteReferenceKind::RELATION : CteReferenceKind::OTHER;
+}
+
+struct CteReferenceCounts {
+	idx_t relation = 0;
+	idx_t other = 0;
+};
+
+void CountRelationReferences(const string &sql, bool starts_from_clause, const unordered_set<string> &cte_names,
+                             unordered_map<string, CteReferenceCounts> &counts) {
+	VisitIdentifierTokenPositions(sql, [&](const string &token, idx_t start, idx_t end) {
+		if (cte_names.find(token) == cte_names.end()) {
+			return;
+		}
+		switch (ClassifyCteReference(sql, start, end, starts_from_clause)) {
+		case CteReferenceKind::RELATION:
+			counts[token].relation++;
+			break;
+		case CteReferenceKind::OTHER:
+			counts[token].other++;
+			break;
+		case CteReferenceKind::QUALIFIER:
+			break;
+		}
+	});
+}
+
+/// Replace each relation reference to a name in `derived_tables` with its derived-table SQL. Qualifiers keep working
+/// because the derived table keeps the CTE name as its alias.
+string SubstituteDerivedTables(const string &sql, bool starts_from_clause,
+                               const unordered_map<string, string> &derived_tables) {
+	string result;
+	idx_t copied = 0;
+	VisitIdentifierTokenPositions(sql, [&](const string &token, idx_t start, idx_t end) {
+		auto entry = derived_tables.find(token);
+		if (entry == derived_tables.end() ||
+		    ClassifyCteReference(sql, start, end, starts_from_clause) != CteReferenceKind::RELATION) {
+			return;
+		}
+		result.append(sql, copied, start - copied);
+		result += entry->second;
+		copied = end;
+	});
+	if (copied == 0) {
+		return sql;
+	}
+	result.append(sql, copied, string::npos);
+	return result;
+}
+
+/// Visit every SQL fragment of a SelectParts; only FROM starts with a relation.
+template <class CALLBACK>
+void ForEachPartsFragment(SelectParts &p, CALLBACK &&callback) {
+	for (auto &e : p.select_exprs) {
+		callback(e, false);
+	}
+	callback(p.from, true);
+	for (auto &c : p.where_conds) {
+		callback(c, false);
+	}
+	callback(p.group_by, false);
+	for (auto &c : p.having_conds) {
+		callback(c, false);
+	}
+	for (auto &o : p.order_items) {
+		callback(o, false);
+	}
+	callback(p.limit, false);
+	callback(p.offset, false);
 }
 
 vector<string> CollectCteDependencies(const string &sql, const unordered_set<string> &cte_names) {
@@ -1225,6 +1329,61 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 
+	// DuckDB binds every CTE of one WITH list as another nested plan node, so a few hundred CTEs exhaust a 1 MB
+	// stack in the planner even when each CTE depends on only a handful of others. A long list therefore renders
+	// each CTE read once as a derived table at that read, which nests only as deep as its real dependencies (the
+	// depth boundaries above stay CTEs). DuckDB inlines a CTE read once in the same way, so the plan is unchanged.
+	constexpr idx_t MAX_WITH_LIST_CTES = 64;
+	unordered_set<string> derived_table_ctes;
+	if (dialect == SqlDialect::DUCKDB && !has_recursive_cte && prepared.size() > MAX_WITH_LIST_CTES) {
+		unordered_map<string, CteReferenceCounts> counts;
+		CountRelationReferences(final_reference_sql, false, known_cte_names, counts);
+		unordered_set<string> read_by_final;
+		for (const auto &entry : counts) {
+			read_by_final.insert(entry.first);
+		}
+		for (auto &consumer : prepared) {
+			if (consumer.has_select_parts) {
+				ForEachPartsFragment(consumer.select_parts, [&](string &fragment, bool starts_from_clause) {
+					CountRelationReferences(fragment, starts_from_clause, known_cte_names, counts);
+				});
+			} else {
+				CountRelationReferences(consumer.body, false, known_cte_names, counts);
+			}
+		}
+		unordered_map<string, string> derived_tables;
+		for (auto &entry : prepared) {
+			// Dependencies come first in the list, so every derived table read here is already complete.
+			if (!derived_tables.empty()) {
+				if (entry.has_select_parts) {
+					ForEachPartsFragment(entry.select_parts, [&](string &fragment, bool starts_from_clause) {
+						fragment = SubstituteDerivedTables(fragment, starts_from_clause, derived_tables);
+					});
+				} else {
+					entry.body = SubstituteDerivedTables(entry.body, false, derived_tables);
+				}
+			}
+			const auto &name = entry.node->cte_name;
+			auto count = counts.find(name);
+			if (entry.materialized || read_by_final.count(name) || count == counts.end() ||
+			    count->second.relation != 1 || count->second.other != 0) {
+				continue;
+			}
+			vector<string> cols;
+			for (const auto &c : entry.node->cte_column_list) {
+				cols.push_back(QuoteIdentifier(c));
+			}
+			string derived = "(" + PreparedCteBody(entry, dialect) + ") AS " + name;
+			if (!cols.empty()) {
+				derived += " (" + VecToSeparatedList(cols) + ")";
+			}
+			derived_tables.emplace(name, std::move(derived));
+			derived_table_ctes.insert(name);
+		}
+		LPTS_DEBUG_PRINT("[LPTS-CTE] Rendered " + std::to_string(derived_table_ctes.size()) + " of " +
+		                 std::to_string(prepared.size()) + " CTEs as derived tables");
+	}
+
 	// Inline the last CTE as the final SELECT when possible: instead of emitting it as a CTE and
 	// then a redundant closing "SELECT ... FROM <last_cte>", turn its body into the result (with its
 	// output columns aliased to the user-facing names). Only when the final node is a FinalReadNode
@@ -1277,10 +1436,16 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 
 	std::ostringstream out;
 	// WITH on its own line, then each CTE definition at column 0 (body indented INDENT_WIDTH).
-	if (emit_count > 0) {
+	vector<size_t> with_entries;
+	for (size_t i = 0; i < emit_count; ++i) {
+		if (!derived_table_ctes.count(prepared[i].node->cte_name)) {
+			with_entries.push_back(i);
+		}
+	}
+	if (!with_entries.empty()) {
 		out << (has_recursive_cte ? "WITH RECURSIVE" : "WITH") << "\n";
-		for (size_t i = 0; i < emit_count; ++i) {
-			auto &entry = prepared[i];
+		for (size_t w = 0; w < with_entries.size(); ++w) {
+			auto &entry = prepared[with_entries[w]];
 			vector<string> cols;
 			cols.reserve(entry.node->cte_column_list.size());
 			for (const auto &c : entry.node->cte_column_list) {
@@ -1300,7 +1465,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 				// Fallback (set ops, recursive CTE, table functions): the node's single-line body.
 				out << string(INDENT_WIDTH, ' ') << SubstituteColumnTokens(entry.body, rename);
 			}
-			out << "\n)" << (i + 1 < emit_count ? ",\n" : "\n");
+			out << "\n)" << (w + 1 < with_entries.size() ? ",\n" : "\n");
 		}
 	}
 
