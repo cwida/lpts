@@ -8,6 +8,7 @@
 #include "cte_nodes.hpp"
 #include "lpts_helpers.hpp"
 #include "lpts_debug.hpp"
+#include "lpts_sql_scanner.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -127,10 +128,26 @@ vector<string> GuardOrdinalOrderItems(const vector<string> &items) {
 	return out;
 }
 
+template <class SELECT, class VISITOR>
+void VisitSelectSources(SELECT &parts, VISITOR visit) {
+	visit(parts.from);
+	if (parts.join) {
+		visit(parts.join->right);
+	}
+}
+
+void AppendJoin(std::ostringstream &s, const SelectJoin &join, const string &separator) {
+	s << separator << EnumUtil::ToString(join.type) << " JOIN " << join.right.sql << separator << "ON "
+	  << join.condition;
+}
+
 /// Single-line tail (" FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT/OFFSET]").
 string RenderTail(const SelectParts &p) {
 	std::ostringstream t;
-	t << " FROM " << p.from;
+	t << " FROM " << p.from.sql;
+	if (p.join) {
+		AppendJoin(t, *p.join, " ");
+	}
 	if (!p.where_conds.empty()) {
 		t << " WHERE ";
 		for (size_t i = 0; i < p.where_conds.size(); i++) {
@@ -216,7 +233,8 @@ void EmitClauseValue(std::ostringstream &s, size_t pos, size_t expr_col, const s
 /// Pretty-print a SELECT block at indent `pos`. When `out_names` is empty the select expressions are
 /// printed as-is (the enclosing CTE header names the columns); otherwise each is aliased to its output
 /// name (a redundant "x AS x" is dropped).
-string RenderSelectPretty(const SelectParts &p, const vector<string> &out_names, size_t pos, SqlDialect dialect) {
+string RenderSelectPretty(const SelectParts &p, const vector<string> &out_names, size_t pos, SqlDialect dialect,
+                          bool multiline_join = false) {
 	const size_t expr_col = pos + ((!p.group_by.empty() || !p.order_items.empty()) ? 10 : 8);
 	vector<string> select_items;
 	select_items.reserve(p.select_exprs.size());
@@ -235,7 +253,10 @@ string RenderSelectPretty(const SelectParts &p, const vector<string> &out_names,
 	std::ostringstream s;
 	EmitClauseList(s, pos, expr_col, "SELECT", p.select_hint + (p.distinct ? "DISTINCT " : ""), select_items, ", ");
 	s << "\n";
-	EmitClauseValue(s, pos, expr_col, "FROM", p.from);
+	EmitClauseValue(s, pos, expr_col, "FROM", p.from.sql);
+	if (p.join) {
+		AppendJoin(s, *p.join, multiline_join ? "\n" + string(pos, ' ') : " ");
+	}
 	if (!p.where_conds.empty()) {
 		vector<string> w;
 		for (const auto &c : p.where_conds) {
@@ -276,23 +297,26 @@ static bool SupportsMaterializedCte(SqlDialect dialect) {
 	return dialect == SqlDialect::DUCKDB || dialect == SqlDialect::POSTGRES;
 }
 
+void AppendColumnAliases(std::ostringstream &s, const vector<string> &cols, size_t col) {
+	if (cols.empty()) {
+		return;
+	}
+	vector<string> quoted;
+	quoted.reserve(cols.size());
+	for (const auto &name : cols) {
+		quoted.push_back(QuoteIdentifier(name));
+	}
+	s << " (";
+	col += 2;
+	AppendWrapped(s, col, quoted, ", ", col);
+	s << ")";
+}
+
 /// Pretty-print a CTE header: "<name> (<wrapped column list>) AS [MATERIALIZED] (".
 string RenderCteHeader(const string &name, const vector<string> &cols, bool materialized, SqlDialect dialect) {
 	std::ostringstream s;
 	s << name;
-	if (!cols.empty()) {
-		// Quote where needed: generated t{N}_ names pass through unchanged, but a recursive CTE header
-		// carries user-facing (stripped) names that can be reserved words ("begin", "end").
-		vector<string> quoted;
-		quoted.reserve(cols.size());
-		for (const auto &c : cols) {
-			quoted.push_back(QuoteIdentifier(c));
-		}
-		s << " (";
-		size_t col = name.size() + 2; // after "<name> ("
-		AppendWrapped(s, col, quoted, ", ", name.size() + 2);
-		s << ")";
-	}
+	AppendColumnAliases(s, cols, name.size());
 	s << (materialized && SupportsMaterializedCte(dialect) ? " AS MATERIALIZED (" : " AS (");
 	return s.str();
 }
@@ -306,7 +330,10 @@ void RenameParts(SelectParts &p, const unordered_map<string, string> &m) {
 		e = SubstituteColumnTokens(e, m);
 	}
 	p.select_hint = SubstituteColumnTokens(p.select_hint, m);
-	p.from = SubstituteColumnTokens(p.from, m);
+	VisitSelectSources(p, [&](SelectSource &source) { source.sql = SubstituteColumnTokens(source.sql, m); });
+	if (p.join) {
+		p.join->condition = SubstituteColumnTokens(p.join->condition, m);
+	}
 	for (auto &c : p.where_conds) {
 		c = SubstituteColumnTokens(c, m);
 	}
@@ -399,6 +426,322 @@ void CountCteReferences(const string &sql, const unordered_set<string> &cte_name
 
 string PreparedCteBody(const PreparedCte &entry, SqlDialect dialect) {
 	return entry.has_select_parts ? RenderSelectPretty(entry.select_parts, {}, 0, dialect) : entry.body;
+}
+
+template <class RENDER_BRANCH>
+string RenderUnion(const UnionNode &node, idx_t indent, RENDER_BRANCH render_branch) {
+	const string keyword = node.IsUnionAll() ? "UNION ALL" : "UNION";
+	const string op = indent ? "\n" + string(indent, ' ') + keyword + "\n" : " " + keyword + " ";
+	std::ostringstream result;
+	const auto &branches = node.Branches();
+	for (idx_t i = 0; i < branches.size(); i++) {
+		if (i > 0) {
+			result << op;
+		}
+		result << render_branch(branches[i].BuildSelectParts(node.cte_column_list.size()), i);
+	}
+	return result.str();
+}
+
+const UnionNode *GetUnionAll(const PreparedCte &entry) {
+	// Deduplication may have replaced a UnionNode's body with a plain SELECT.
+	auto *node = entry.has_select_parts ? nullptr : dynamic_cast<const UnionNode *>(entry.node);
+	return node && node->IsUnionAll() ? node : nullptr;
+}
+
+constexpr idx_t MAX_INLINE_CTE_DEPTH = 16;
+
+bool OpensQueryScope(const PreparedCte &entry) {
+	auto *join = dynamic_cast<const JoinNode *>(entry.node);
+	return GetUnionAll(entry) || (join && join->OpensSubqueryScope());
+}
+
+[[noreturn]] void ThrowSqlDepth(const string &feature, idx_t depth, idx_t max_depth) {
+	ThrowLptsNotImplemented("LPTS_UNSUPPORTED_SQL_DEPTH", SqlDialect::DUCKDB, feature, std::to_string(depth),
+	                        "SQL rendering", "generated query exceeds the depth limit of " + std::to_string(max_depth));
+}
+
+// CTE bodies and UNION ALL arms each have their own lexical scope. Place definitions bottom-up
+// in dependency order after visiting consumers in reverse order. A definition belongs in the
+// nearest common scope of its consumers, so readers in separate arms share one definition.
+class QueryScopes {
+	struct Scope {
+		idx_t parent = 0;
+		idx_t depth = 0;
+		bool local = false;
+		vector<idx_t> definitions;
+	};
+
+	vector<Scope> scopes;
+	vector<idx_t> owners;
+	vector<idx_t> branch_starts;
+	vector<bool> source_use;
+	vector<bool> inlined;
+	unordered_map<string, idx_t> entries;
+
+	idx_t CommonScope(idx_t a, idx_t b) const {
+		while (a != b) {
+			if (scopes[a].depth >= scopes[b].depth) {
+				a = scopes[a].parent;
+			} else {
+				b = scopes[b].parent;
+			}
+		}
+		return a;
+	}
+
+	void AddUse(const string &name, idx_t scope, bool is_source = false) {
+		auto it = entries.find(name);
+		if (it == entries.end()) {
+			return;
+		}
+		auto i = it->second;
+		if (owners[i] == DConstants::INVALID_INDEX) {
+			owners[i] = scope;
+			source_use[i] = is_source;
+		} else {
+			owners[i] = CommonScope(owners[i], scope);
+			source_use[i] = false;
+		}
+	}
+
+public:
+	QueryScopes(const vector<PreparedCte> &prepared, const string &final_child,
+	            const unordered_map<string, idx_t> &read_counts, bool enable, bool can_inline)
+	    : scopes(enable ? prepared.size() + 1 : 1), owners(prepared.size(), DConstants::INVALID_INDEX),
+	      branch_starts(prepared.size(), 0), source_use(prepared.size(), false), inlined(prepared.size(), false) {
+		if (!enable) {
+			for (idx_t i = 0; i < prepared.size(); i++) {
+				scopes[0].definitions.push_back(i);
+			}
+			return;
+		}
+		for (idx_t i = 0; i < prepared.size(); i++) {
+			entries.emplace(prepared[i].node->cte_name, i);
+		}
+		AddUse(final_child, 0);
+		for (idx_t i = prepared.size(); i-- > 0;) {
+			const auto &entry = prepared[i];
+			const idx_t body = Body(i);
+			auto owner = owners[i];
+			if (owner == DConstants::INVALID_INDEX || !scopes[owner].local ||
+			    scopes[owner].depth >= MAX_INLINE_CTE_DEPTH) {
+				owner = 0;
+			}
+			owners[i] = owner;
+			scopes[body] = {owner, scopes[owner].depth + 1, owner != 0 || OpensQueryScope(entry), {}};
+			auto reads = read_counts.find(entry.node->cte_name);
+			inlined[i] = owner != 0 && can_inline && source_use[i] && entry.has_select_parts && !entry.materialized &&
+			             reads != read_counts.end() && reads->second == 1;
+			if (!inlined[i]) {
+				scopes[owner].definitions.push_back(i);
+			}
+
+			if (auto *setop = GetUnionAll(entry)) {
+				branch_starts[i] = scopes.size();
+				for (const auto &branch : setop->Branches()) {
+					const auto branch_scope = scopes.size();
+					scopes.push_back({body, scopes[body].depth + 1, true, {}});
+					AddUse(branch.cte_name, branch_scope, true);
+				}
+			} else if (auto *keys = dynamic_cast<const DelimGetNode *>(entry.node)) {
+				AddUse(keys->SourceCteName(), body);
+			} else {
+				vector<string> sources;
+				if (entry.has_select_parts) {
+					VisitSelectSources(entry.select_parts, [&](const SelectSource &source) {
+						if (source.is_cte) {
+							sources.push_back(source.sql);
+							AddUse(source.sql, body, true);
+						}
+					});
+				}
+				for (const auto &dependency : entry.dependencies) {
+					if (std::find(sources.begin(), sources.end(), dependency) == sources.end()) {
+						AddUse(dependency, body);
+					}
+				}
+			}
+		}
+		for (auto &scope : scopes) {
+			std::reverse(scope.definitions.begin(), scope.definitions.end());
+		}
+	}
+
+	static idx_t Body(idx_t index) {
+		return index + 1;
+	}
+
+	idx_t BranchStart(idx_t index) const {
+		return branch_starts[index];
+	}
+
+	const vector<idx_t> &Definitions(idx_t scope) const {
+		return scopes[scope].definitions;
+	}
+
+	bool Scoped() const {
+		return scopes.size() > 1;
+	}
+
+	optional_idx InlineSource(const string &name) const {
+		auto it = entries.find(name);
+		return it != entries.end() && inlined[it->second] ? optional_idx(it->second) : optional_idx();
+	}
+
+	void InlineFinal() {
+		scopes[0].definitions.pop_back();
+	}
+
+	void CheckDepth(const vector<PreparedCte> &prepared) const {
+		// DuckDB binds a WITH scope as nested plan nodes, including independent siblings.
+		// It also binds referenced definitions lazily, so narrow scopes can still form a long chain.
+		// Calibrated against a 1 MiB stack with independent definitions and linear CTE dependencies.
+		constexpr idx_t MAX_WITH_PATH_CTES = 640;
+		constexpr idx_t MAX_CTE_CHAIN = 160;
+		if (prepared.size() > MAX_WITH_PATH_CTES) {
+			for (idx_t scope = 0; scope < scopes.size(); scope++) {
+				idx_t path_ctes = scopes[scope].definitions.size();
+				for (idx_t parent = scope; parent != 0;) {
+					parent = scopes[parent].parent;
+					path_ctes += scopes[parent].definitions.size();
+				}
+				if (path_ctes > MAX_WITH_PATH_CTES) {
+					ThrowSqlDepth("WITH scope", path_ctes, MAX_WITH_PATH_CTES);
+				}
+			}
+		}
+		if (prepared.size() > MAX_CTE_CHAIN) {
+			unordered_map<string, idx_t> depths;
+			for (const auto &entry : prepared) {
+				idx_t depth = 1;
+				for (const auto &name : entry.dependencies) {
+					auto dependency = depths.find(name);
+					if (dependency != depths.end()) {
+						depth = std::max(depth, dependency->second + 1);
+					}
+				}
+				if (depth > MAX_CTE_CHAIN) {
+					ThrowSqlDepth("CTE dependency", depth, MAX_CTE_CHAIN);
+				}
+				depths.emplace(entry.node->cte_name, depth);
+			}
+		}
+	}
+};
+
+vector<string> RenamedColumns(const CteNode &node, const unordered_map<string, string> &rename) {
+	vector<string> cols;
+	cols.reserve(node.cte_column_list.size());
+	for (const auto &col : node.cte_column_list) {
+		cols.push_back(SubstituteColumnTokens(col, rename));
+	}
+	return cols;
+}
+
+class QueryRenderer {
+	const vector<PreparedCte> &prepared;
+	const QueryScopes &scopes;
+	const unordered_map<string, string> &rename;
+	SqlDialect dialect;
+
+	string Select(SelectParts parts, idx_t indent, const vector<string> &names = {}, bool multiline = false) const {
+		RenameParts(parts, rename);
+		if (scopes.Scoped()) {
+			VisitSelectSources(parts, [&](SelectSource &input) {
+				if (!input.is_cte) {
+					return;
+				}
+				auto producer = scopes.InlineSource(input.sql);
+				if (!producer.IsValid()) {
+					return;
+				}
+				const auto i = producer.GetIndex();
+				const auto &node = *prepared[i].node;
+				const string alias = ") AS " + node.cte_name;
+				std::ostringstream source;
+				source << "(\n" << Body(i, indent + INDENT_WIDTH) << "\n" << string(indent, ' ') << alias;
+				AppendColumnAliases(source, RenamedColumns(node, rename), indent + alias.size());
+				input = {source.str()};
+			});
+		}
+		return RenderSelectPretty(parts, names, indent, dialect, multiline);
+	}
+
+	string Body(idx_t i, idx_t indent, const vector<string> &names = {}) const {
+		std::ostringstream out;
+		if (scopes.Scoped()) {
+			Definitions(out, QueryScopes::Body(i), indent);
+		}
+		const auto &entry = prepared[i];
+		if (entry.has_select_parts) {
+			out << Select(entry.select_parts, indent, names, scopes.Scoped() && indent > INDENT_WIDTH);
+		} else if (auto start = scopes.BranchStart(i)) {
+			out << RenderUnion(*GetUnionAll(entry), indent, [&](SelectParts arm, idx_t branch) {
+				auto scope = start + branch;
+				if (scopes.Definitions(scope).empty()) {
+					return Select(std::move(arm), indent);
+				}
+				std::ostringstream sql;
+				const auto pad = string(indent, ' ');
+				sql << pad << "(\n";
+				Definitions(sql, scope, indent + INDENT_WIDTH);
+				sql << Select(std::move(arm), indent + INDENT_WIDTH) << "\n" << pad << ")";
+				return sql.str();
+			});
+		} else {
+			out << string(indent, ' ') << SubstituteColumnTokens(entry.body, rename);
+		}
+		return out.str();
+	}
+
+public:
+	QueryRenderer(const vector<PreparedCte> &prepared, const QueryScopes &scopes,
+	              const unordered_map<string, string> &rename, SqlDialect dialect)
+	    : prepared(prepared), scopes(scopes), rename(rename), dialect(dialect) {
+	}
+
+	void Definitions(std::ostringstream &out, idx_t scope, idx_t indent, bool recursive = false) const {
+		const auto &definitions = scopes.Definitions(scope);
+		if (definitions.empty()) {
+			return;
+		}
+		const string pad(indent, ' ');
+		out << pad << (recursive ? "WITH RECURSIVE" : "WITH") << "\n";
+		for (idx_t n = 0; n < definitions.size(); n++) {
+			const auto i = definitions[n];
+			const auto &entry = prepared[i];
+			const auto cols = RenamedColumns(*entry.node, rename);
+			out << pad << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect) << "\n";
+			// Feldera validates projection names before applying positional CTE aliases.
+			const bool name_outputs = dialect == SqlDialect::FELDERA && dynamic_cast<ProjectNode *>(entry.node);
+			out << Body(i, indent + INDENT_WIDTH, name_outputs ? cols : vector<string>());
+			out << "\n" << pad << (n + 1 < definitions.size() ? "),\n" : ")\n");
+		}
+	}
+
+	string FinalSelect(SelectParts parts, const vector<string> &names) const {
+		return Select(std::move(parts), 0, names);
+	}
+};
+
+void CheckSqlNesting(const string &sql) {
+	// Opaque SQL fragments (e.g. recursive steps and scalar expressions) can contain
+	// nesting that is invisible in the relation graph.
+	constexpr idx_t MAX_SQL_NESTING = 192;
+	idx_t depth = 0;
+	for (idx_t i = 0; i < sql.size(); i++) {
+		idx_t end;
+		if (TryReadSkippableSqlSpan(sql, i, end)) {
+			i = end - 1;
+		} else if (sql[i] == '(') {
+			if (++depth > MAX_SQL_NESTING) {
+				ThrowSqlDepth("SQL nesting", depth, MAX_SQL_NESTING);
+			}
+		} else if (sql[i] == ')' && depth > 0) {
+			depth--;
+		}
+	}
 }
 
 } // namespace
@@ -565,9 +908,9 @@ bool GetNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 		return false;
 	}
 	out.select_exprs = RenderGetSelectColumns(column_names, column_is_expression, dialect);
-	out.from = catalog.empty() ? (snapshot ? DialectQuoteIdent(table_name, dialect) : table_name)
-	                           : DialectQualifiedTableName(catalog, schema_path, table_name, dialect);
-	out.from += RenderSnapshotSuffix(snapshot.get(), dialect);
+	out.from.sql = catalog.empty() ? (snapshot ? DialectQuoteIdent(table_name, dialect) : table_name)
+	                               : DialectQualifiedTableName(catalog, schema_path, table_name, dialect);
+	out.from.sql += RenderSnapshotSuffix(snapshot.get(), dialect);
 	out.where_conds = table_filters; // already complete conditions; the renderer wraps each in parens
 	return true;
 }
@@ -577,7 +920,7 @@ bool FilterNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	// Use explicit column list so COLUMN_LIFETIME projection_map pruning is
 	// respected: SELECT * would expose more columns than the CTE header declares.
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	out.where_conds = conditions;
 	return true;
 }
@@ -596,7 +939,7 @@ bool ProjectNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 		return false; // SELECT * — cannot positionally alias.
 	}
 	out.select_exprs = column_names;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	return true;
 }
 
@@ -619,7 +962,7 @@ bool AggregateNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const
 	for (const auto &a : aggregate_expressions) {
 		out.select_exprs.push_back(a);
 	}
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	out.group_by = group_by_clause;
 	return true;
 }
@@ -810,8 +1153,6 @@ bool JoinNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	    join_type == JoinType::SINGLE) {
 		return false;
 	}
-	std::ostringstream f;
-	f << left_cte_name << " ";
 	switch (join_type) {
 	case JoinType::INNER:
 	case JoinType::LEFT:
@@ -819,18 +1160,14 @@ bool JoinNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	case JoinType::OUTER:
 	case JoinType::SEMI:
 	case JoinType::ANTI:
-		f << EnumUtil::ToString(join_type);
-		break;
-	case JoinType::SINGLE:
-		f << "LEFT";
 		break;
 	default:
 		return false;
 	}
-	f << " JOIN " << right_cte_name << " ON " << JoinConditionsToSQL(join_conditions);
 	out.select_hint = SparkBroadcastHint(dialect);
 	out.select_exprs = select_expressions.empty() ? cte_column_list : select_expressions;
-	out.from = f.str();
+	out.from = {left_cte_name, true};
+	out.join = SelectJoin {{right_cte_name, true}, join_type, JoinConditionsToSQL(join_conditions)};
 	return true;
 }
 
@@ -845,7 +1182,7 @@ string PositionalJoinNode::ToQuery(SqlDialect dialect) {
 bool SampleNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	(void)dialect;
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name + " USING SAMPLE " + sample_clause;
+	out.from.sql = child_cte_name + " USING SAMPLE " + sample_clause;
 	return true;
 }
 
@@ -858,26 +1195,22 @@ string SampleNode::ToQuery(SqlDialect dialect) {
 	return "SELECT " + VecToSeparatedList(items) + tail;
 }
 
-string UnionNode::ToQuery(SqlDialect dialect) {
-	// A branch that exposes MORE columns than the union's arity (e.g. an inner ORDER BY key kept as an
-	// extra projected column) must select only the first arity-many columns — `SELECT *` would make the
-	// two sides' column counts differ.
-	const size_t arity = cte_column_list.size();
-	std::ostringstream union_str;
-	for (size_t i = 0; i < branches.size(); i++) {
-		if (i > 0) {
-			union_str << (is_union_all ? " UNION ALL " : " UNION ");
-		}
-		const auto &branch = branches[i];
-		if (arity > 0 && branch.columns.size() > arity) {
-			vector<string> first_cols(branch.columns.begin(), branch.columns.begin() + arity);
-			union_str << "SELECT " << VecToSeparatedList(first_cols) << " FROM ";
-		} else {
-			union_str << "SELECT * FROM ";
-		}
-		union_str << branch.cte_name;
+SelectParts UnionNode::Branch::BuildSelectParts(idx_t arity) const {
+	SelectParts parts;
+	// An ORDER BY can leave a hidden sort key on a branch. Project only the union's visible columns.
+	if (arity > 0 && columns.size() > arity) {
+		parts.select_exprs.assign(columns.begin(), columns.begin() + arity);
+	} else {
+		parts.select_exprs.emplace_back("*");
 	}
-	return union_str.str();
+	parts.from = {cte_name, true};
+	return parts;
+}
+
+string UnionNode::ToQuery(SqlDialect dialect) {
+	return RenderUnion(*this, 0, [](const SelectParts &parts, idx_t) {
+		return "SELECT " + VecToSeparatedList(parts.select_exprs) + " FROM " + parts.from.sql;
+	});
 }
 
 string ExceptNode::ToQuery(SqlDialect dialect) {
@@ -924,7 +1257,7 @@ bool OrderNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	// Use explicit column list so COLUMN_LIFETIME projection_map pruning is
 	// respected: SELECT * would expose more columns than the CTE header declares.
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	out.order_items = order_items;
 	return true;
 }
@@ -940,7 +1273,7 @@ string OrderNode::ToQuery(SqlDialect dialect) {
 bool LimitNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	(void)dialect;
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	if (!limit_str.empty()) {
 		out.limit =
 		    limit_needs_child_scalar ? ("(SELECT first(" + limit_str + ") FROM " + child_cte_name + ")") : limit_str;
@@ -966,7 +1299,7 @@ string LimitNode::ToQuery(SqlDialect dialect) {
 bool TopNNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	(void)dialect;
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	out.order_items = order_items;
 	if (limit > 0) {
 		out.limit = std::to_string(limit);
@@ -994,7 +1327,7 @@ bool DistinctNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const 
 	}
 	out.distinct = true;
 	out.select_exprs = cte_column_list;
-	out.from = child_cte_name;
+	out.from = {child_cte_name, true};
 	return true;
 }
 
@@ -1024,7 +1357,7 @@ string DelimGetNode::ToQuery(SqlDialect dialect) {
 bool MergedSelectNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	(void)dialect;
 	out.select_exprs = select_exprs; // raw expressions; the output names live in cte_column_list
-	out.from = from_clause;
+	out.from = from;
 	out.where_conds = where_conditions;
 	out.having_conds = having_conditions;
 	out.group_by = group_by_text;
@@ -1055,7 +1388,7 @@ string RecursiveCteNode::ToQuery(SqlDialect dialect) {
 
 /// Serialize the entire CTE list into a SQL string.
 /// Output format: WITH cte_0(...) AS (...), cte_1(...) AS (...), ... SELECT ...;
-string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names) {
+string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout) {
 	// Override final column aliases if output_names are provided
 	if (!output_names.empty()) {
 		auto *fr = dynamic_cast<FinalReadNode *>(final_node.get());
@@ -1118,7 +1451,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 				// turning a parent join into an ambiguous self-join while still sharing the expensive producer.
 				SelectParts alias_parts;
 				alias_parts.select_exprs = representative.cte_column_list;
-				alias_parts.from = representative.cte_name;
+				alias_parts.from = {representative.cte_name, true};
 				PreparedCte alias {
 				    node.get(), true, false, std::move(alias_parts), string(), {representative.cte_name}};
 				prepared.push_back(std::move(alias));
@@ -1152,7 +1485,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 			final_child_columns.push_back(column);
 			final_parts.select_exprs.push_back(column);
 		}
-		final_parts.from = final_child_name;
+		final_parts.from = {final_child_name, true};
 		final_reference_sql = RenderSelectPretty(final_parts, fr->final_column_list, 0, dialect);
 	} else {
 		final_reference_sql = final_node->ToQuery(dialect);
@@ -1187,14 +1520,21 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	// when it remains shared, and a depth boundary is added only to a single-use
 	// node whose evaluation count cannot change. Short plans cannot reach the
 	// depth limit and need no extra SQL scan.
-	constexpr idx_t MAX_INLINE_CTE_DEPTH = 16;
 	const bool check_inline_depth =
 	    dialect == SqlDialect::DUCKDB && !has_recursive_cte && prepared.size() >= MAX_INLINE_CTE_DEPTH;
+	const bool scope_queries = layout == CteLayout::SCOPED && dialect == SqlDialect::DUCKDB && !has_recursive_cte &&
+	                           std::any_of(prepared.begin(), prepared.end(), OpensQueryScope);
 	unordered_map<string, idx_t> reference_counts;
-	if (!reused_ctes.empty() || check_inline_depth) {
+	if (!reused_ctes.empty() || check_inline_depth || scope_queries) {
 		CountCteReferences(final_reference_sql, known_cte_names, reference_counts);
 		for (const auto &consumer : prepared) {
-			CountCteReferences(PreparedCteBody(consumer, dialect), known_cte_names, reference_counts);
+			if (scope_queries && consumer.has_select_parts && consumer.select_parts.join) {
+				// Column qualifiers in a join do not read either input a second time.
+				VisitSelectSources(consumer.select_parts,
+				                   [&](const SelectSource &source) { reference_counts[source.sql]++; });
+			} else {
+				CountCteReferences(PreparedCteBody(consumer, dialect), known_cte_names, reference_counts);
+			}
 		}
 		for (auto &entry : prepared) {
 			if (reused_ctes.find(entry.node->cte_name) != reused_ctes.end()) {
@@ -1203,7 +1543,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 
-	// DuckDB inlines singly referenced CTEs during binding. A long chain can
+	// DuckDB can inline singly referenced CTEs during planning. A long chain can
 	// therefore become one deeply nested plan, overflowing the small stack of a
 	// query worker while decorrelating subqueries. Keep the inlined depth bounded
 	// with a few real CTE boundaries. Each generated CTE represents a logical
@@ -1225,27 +1565,34 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 
+	QueryScopes scopes(prepared, final_child_name, reference_counts, scope_queries, plan_is_repeatable);
+	LPTS_DEBUG_PRINT("[LPTS-CTE] " + std::to_string(scopes.Definitions(0).size()) + " top-level CTEs after placement");
+
 	// Inline the last CTE as the final SELECT when possible: instead of emitting it as a CTE and
 	// then a redundant closing "SELECT ... FROM <last_cte>", turn its body into the result (with its
 	// output columns aliased to the user-facing names). Only when the final node is a FinalReadNode
 	// whose child is the last CTE and that CTE renders as a plain SELECT (BuildSelectParts succeeds).
 	SelectParts last_parts;
 	const bool inline_last = fr && !prepared.empty() && !prepared.back().materialized &&
-	                         prepared.back().node->cte_name == final_child_name && prepared.back().has_select_parts;
+	                         prepared.back().node->cte_name == final_child_name && prepared.back().has_select_parts &&
+	                         (!scope_queries || scopes.Definitions(QueryScopes::Body(prepared.size() - 1)).empty());
 	if (inline_last) {
+		scopes.InlineFinal();
 		last_parts = prepared.back().select_parts;
 		if (last_parts.select_exprs.size() > fr->final_column_list.size()) {
 			last_parts.select_exprs.resize(fr->final_column_list.size());
 		}
 	}
+	const bool check_depth = layout == CteLayout::SCOPED && dialect == SqlDialect::DUCKDB;
+	if (check_depth) {
+		scopes.CheckDepth(prepared);
+	}
 	const size_t emit_count = inline_last ? prepared.size() - 1 : prepared.size();
 
 	// Build a "de-prefix" rename map for column identifiers: a generated t{N}_{bare} column name
 	// collapses to its bare {bare} form when that bare is globally unique across all introduced
-	// column names and is a safe unquoted identifier. This drops the t{N}_ prefix wherever it isn't
-	// needed to disambiguate. CTE names are NOT collapsed; a column whose full name happens to equal
-	// a CTE name is left alone so the shared token isn't rewritten. Only the emitted CTEs count
-	// (an inlined last CTE contributes no column definitions of its own).
+	// column names and is a safe unquoted identifier. Relation names stay intact, including those
+	// rendered as derived-table aliases. The final inlined SELECT defines only its user-facing names.
 	unordered_set<string> cte_names;
 	for (size_t i = 0; i < emit_count; i++) {
 		cte_names.insert(prepared[i].node->cte_name);
@@ -1276,45 +1623,19 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	}
 
 	std::ostringstream out;
-	// WITH on its own line, then each CTE definition at column 0 (body indented INDENT_WIDTH).
-	if (emit_count > 0) {
-		out << (has_recursive_cte ? "WITH RECURSIVE" : "WITH") << "\n";
-		for (size_t i = 0; i < emit_count; ++i) {
-			auto &entry = prepared[i];
-			vector<string> cols;
-			cols.reserve(entry.node->cte_column_list.size());
-			for (const auto &c : entry.node->cte_column_list) {
-				cols.push_back(SubstituteColumnTokens(c, rename));
-			}
-			out << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect) << "\n";
-			if (entry.has_select_parts) {
-				SelectParts p = entry.select_parts;
-				RenameParts(p, rename);
-				// DataFusion validates a projection's expression names before applying the
-				// enclosing CTE's positional column aliases. Name Feldera projection
-				// expressions inside the SELECT so duplicate inputs remain distinguishable.
-				const bool name_projection_outputs =
-				    dialect == SqlDialect::FELDERA && dynamic_cast<ProjectNode *>(entry.node) != nullptr;
-				out << RenderSelectPretty(p, name_projection_outputs ? cols : vector<string>(), INDENT_WIDTH, dialect);
-			} else {
-				// Fallback (set ops, recursive CTE, table functions): the node's single-line body.
-				out << string(INDENT_WIDTH, ' ') << SubstituteColumnTokens(entry.body, rename);
-			}
-			out << "\n)" << (i + 1 < emit_count ? ",\n" : "\n");
-		}
-	}
+	QueryRenderer renderer(prepared, scopes, rename, dialect);
+	renderer.Definitions(out, 0, 0, has_recursive_cte);
 
 	// Final statement at column 0.
 	if (inline_last) {
-		RenameParts(last_parts, rename);
-		out << RenderSelectPretty(last_parts, fr->final_column_list, 0, dialect);
+		out << renderer.FinalSelect(std::move(last_parts), fr->final_column_list);
 	} else if (fr) {
 		// Closing "SELECT <child col> AS <user name> FROM <last cte>".
 		SelectParts p;
 		for (const auto &c : final_child_columns) {
 			p.select_exprs.push_back(SubstituteColumnTokens(c, rename));
 		}
-		p.from = final_child_name;
+		p.from = {final_child_name, true};
 		out << RenderSelectPretty(p, fr->final_column_list, 0, dialect);
 	} else {
 		// Non-SELECT terminal (e.g. INSERT): keep its own rendering, but put the trailing
@@ -1334,7 +1655,10 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		// A materialization boundary around the result keeps DuckDB 2.0's recursive
 		// pipeline state intact without eagerly evaluating an unneeded recursive branch.
 		sql.pop_back(); // terminal semicolon
-		return "WITH __lpts_result AS MATERIALIZED (\n" + sql + "\n) SELECT * FROM __lpts_result;";
+		sql = "WITH __lpts_result AS MATERIALIZED (\n" + sql + "\n) SELECT * FROM __lpts_result;";
+	}
+	if (check_depth) {
+		CheckSqlNesting(sql);
 	}
 	return sql;
 }

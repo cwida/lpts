@@ -809,11 +809,11 @@ private:
 		// Materialize the FROM input: absorb the base-table scan, else recurse to a child CTE.
 		unordered_map<string, string> col_map; // visible col name → folded expr over FROM source.
 		vector<string> visible;                // visible column names, in order.
-		string from_clause;
+		SelectSource from;
 		if (absorb_get) {
-			from_clause = DialectQualifiedTableName(absorb_get->catalog, absorb_get->schema_path,
-			                                        absorb_get->table_name, dialect);
-			from_clause += RenderSnapshotSuffix(absorb_get->snapshot.get(), dialect);
+			from.sql = DialectQualifiedTableName(absorb_get->catalog, absorb_get->schema_path, absorb_get->table_name,
+			                                     dialect);
+			from.sql += RenderSnapshotSuffix(absorb_get->snapshot.get(), dialect);
 			for (size_t i = 0; i < absorb_get->cte_column_names.size(); i++) {
 				// Struct field-extraction columns are raw SQL expressions, emitted verbatim; plain columns
 				// are quoted identifiers.
@@ -824,7 +824,7 @@ private:
 			}
 		} else {
 			unique_ptr<CteNode> input_cte = FlattenNode(input);
-			from_clause = input_cte->cte_name;
+			from = {input_cte->cte_name, true};
 			visible = input_cte->cte_column_list;
 			for (const auto &c : input_cte->cte_column_list) {
 				col_map[c] = c;
@@ -951,11 +951,11 @@ private:
 		}
 		const size_t my_index = node_count++;
 		LPTS_DEBUG_PRINT("[LPTS-CTE] MergedSelect: block_" + std::to_string(my_index) +
-		                 " n_ops=" + std::to_string(n_ops) + " from='" + from_clause + "'");
-		return make_uniq<MergedSelectNode>(my_index, std::move(visible), std::move(select_exprs),
-		                                   std::move(from_clause), std::move(where_conditions),
-		                                   std::move(having_conditions), std::move(group_by_text),
-		                                   std::move(order_items), std::move(limit_out), std::move(offset_out));
+		                 " n_ops=" + std::to_string(n_ops) + " from='" + from.sql + "'");
+		return make_uniq<MergedSelectNode>(my_index, std::move(visible), std::move(select_exprs), std::move(from),
+		                                   std::move(where_conditions), std::move(having_conditions),
+		                                   std::move(group_by_text), std::move(order_items), std::move(limit_out),
+		                                   std::move(offset_out));
 	}
 
 	/// Mark a join's right (inner) side — which is always materialized in its own CTE — by appending
@@ -1053,6 +1053,7 @@ private:
 			                 "' RIGHT='" + right_name + "' mark_expr='" + dj.mark_expression + "'");
 			auto join_node = make_uniq<JoinNode>(my_index, dj.cte_column_names, left_cte_name, right_name, dj.join_type,
 			                                     conditions, dj.mark_expression);
+			join_node->is_delim_join = true;
 			join_node->mark_lhs_key = dj.mark_lhs_key;
 			join_node->mark_rhs_key = dj.mark_rhs_key;
 			join_node->mark_correlation_conditions = dj.mark_correlation_conditions;

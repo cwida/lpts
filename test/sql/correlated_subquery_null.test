@@ -36,6 +36,14 @@ SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS NULL) AS e FROM 
 3	true
 NULL	true
 
+# Keep the keys and inner relation in the decorrelated join's scope.
+query II
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       regexp_matches(sql, '(?m)^    WITH$') AND contains(sql, 'IS NOT DISTINCT FROM')
+FROM lpts_query('SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS NULL) AS e FROM integers i1');
+----
+1	true
+
 # Multi-column (row) IN with three-valued logic: no exact match, but a NULL operand makes the membership
 # comparison indeterminate → NULL (not FALSE).
 statement ok

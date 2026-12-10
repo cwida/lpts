@@ -154,6 +154,93 @@ FROM lpts_query('SELECT id, name FROM users' || repeat(' UNION ALL SELECT id, de
 ----
 1	55
 
+# Distinct branch projections must stay local even when a UNION ALL has hundreds of arms.
+statement ok
+SET VARIABLE wide_union = (
+    SELECT string_agg('SELECT id + ' || i || ' AS id, name FROM users WHERE id <> ' || i,
+                      ' UNION ALL ' ORDER BY i)
+    FROM range(256) AS r(i)
+);
+
+statement ok
+SET VARIABLE wide_union_sql = (SELECT sql FROM lpts_query(getvariable('wide_union')));
+
+query II
+SELECT length(regexp_extract_all(getvariable('wide_union_sql'), '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')) <= 2,
+       length(regexp_extract_all(getvariable('wide_union_sql'), '(?m)^    UNION ALL$'))
+----
+true	255
+
+query II
+WITH rewritten AS (FROM query(getvariable('wide_union_sql'))),
+     original AS (FROM query(getvariable('wide_union')))
+SELECT (SELECT count(*) FROM (FROM rewritten EXCEPT ALL FROM original)),
+       (SELECT count(*) FROM (FROM original EXCEPT ALL FROM rewritten));
+----
+0	0
+
+# Each arm owns both filtered join inputs. Unmatched users still contribute a NULL department per arm.
+statement ok
+SET VARIABLE joined_union = (
+    SELECT string_agg('SELECT u.id, s.dept FROM users u LEFT JOIN staff s ON u.id = s.id AND s.salary <> ' || i ||
+                      ' WHERE u.id <> ' || i, ' UNION ALL ' ORDER BY i)
+    FROM range(256) AS r(i)
+);
+
+statement ok
+SET VARIABLE joined_union_sql = (SELECT sql FROM lpts_query(getvariable('joined_union')));
+
+query II
+SELECT length(regexp_extract_all(getvariable('joined_union_sql'), '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       length(regexp_extract_all(getvariable('joined_union_sql'), '(?m)^ +(?:LEFT|RIGHT) JOIN \($'))
+----
+1	256
+
+query II
+WITH rewritten AS (FROM query(getvariable('joined_union_sql'))),
+     original AS (FROM query(getvariable('joined_union')))
+SELECT (SELECT count(*) FROM (FROM rewritten EXCEPT ALL FROM original)),
+       (SELECT count(*) FROM (FROM original EXCEPT ALL FROM rewritten));
+----
+0	0
+
+# Both arms see the materialized input in the UNION scope.
+query IT rowsort
+WITH shared AS MATERIALIZED (SELECT id, name FROM users)
+SELECT id, name FROM shared WHERE id <= 2
+UNION ALL
+SELECT id, name FROM shared WHERE id >= 2;
+----
+1	Alice
+2	Bob
+2	Bob
+3	Carol
+
+query II
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       regexp_matches(sql, '(?m)^    t[0-9]+_[a-z_]+ .* AS MATERIALIZED \($')
+FROM lpts_query('WITH shared AS MATERIALIZED (SELECT id, name FROM users)
+                 SELECT id, name FROM shared WHERE id <= 2
+                 UNION ALL
+                 SELECT id, name FROM shared WHERE id >= 2');
+----
+1	true
+
+# Separate UNION inputs share a scan per arm, so those scans require an enclosing WITH scope.
+statement ok
+SET VARIABLE wide_shared_join = (
+    SELECT 'SELECT count(*) FROM (' || string_agg('SELECT id + 1 AS id FROM users WHERE id <> ' || i,
+                                                 ' UNION ALL ' ORDER BY i) ||
+           ') AS a JOIN (' || string_agg('SELECT id + 2 AS id FROM users WHERE id <> ' || i,
+                                         ' UNION ALL ' ORDER BY i) || ') AS b ON a.id = b.id'
+    FROM range(704) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('wide_shared_join'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
+
 # Each arm selects by position, truncates any hidden sort key, and retains its bound casts.
 query RT rowsort
 (SELECT id::SMALLINT AS result_id, name AS label FROM users ORDER BY length(name), id DESC LIMIT 1)

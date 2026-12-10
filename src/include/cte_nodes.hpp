@@ -4,6 +4,8 @@
 #include "duckdb/parser/tableref/at_clause.hpp"
 #include "sql_dialect.hpp"
 
+#include <optional>
+
 namespace duckdb {
 
 //==============================================================================
@@ -43,6 +45,17 @@ namespace duckdb {
 //       └── ExceptNode     — EXCEPT / EXCEPT ALL
 //==============================================================================
 
+struct SelectSource {
+	string sql;
+	bool is_cte = false;
+};
+
+struct SelectJoin {
+	SelectSource right;
+	JoinType type;
+	string condition;
+};
+
 /// Structured SELECT-block clauses for a node that renders as a plain SELECT. Used by both the
 /// single-line and the pretty-printed serializers so there is one source of truth per node.
 /// `select_exprs` is positionally aligned with the node's `cte_column_list` (its output names).
@@ -50,7 +63,8 @@ struct SelectParts {
 	bool distinct = false;
 	string select_hint;          ///< Optional prefix emitted right after SELECT (e.g. Spark "/*+ BROADCAST(x) */ ").
 	vector<string> select_exprs; ///< Raw SELECT expressions (no "AS"), aligned with cte_column_list.
-	string from;                 ///< FROM source (table ref, CTE name, "a JOIN b ON ...", "x USING SAMPLE ...").
+	SelectSource from;           ///< Left source when a join is present.
+	std::optional<SelectJoin> join;
 	vector<string> where_conds;  ///< Raw WHERE conditions (parens added by the renderer).
 	string group_by;             ///< GROUP BY body, or empty.
 	vector<string> having_conds; ///< Raw HAVING conditions (parens added by the renderer).
@@ -293,6 +307,10 @@ public:
 	vector<string> mark_membership_rhs;
 	bool mark_join_has_equality = false;
 	bool native_mark_syntax_supported = true;
+	bool is_delim_join = false;
+	bool OpensSubqueryScope() const {
+		return is_delim_join || join_type == JoinType::SINGLE || !mark_expression.empty();
+	}
 	~JoinNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
 	// Constructor.
@@ -349,6 +367,8 @@ public:
 	struct Branch {
 		string cte_name;
 		vector<string> columns;
+
+		SelectParts BuildSelectParts(idx_t arity) const;
 	};
 
 private:
@@ -360,6 +380,12 @@ public:
 	UnionNode(const size_t index, vector<string> cte_column_names, vector<Branch> branches, const bool union_all)
 	    : CteNode(index, "t" + std::to_string(index) + "_union", std::move(cte_column_names)),
 	      branches(std::move(branches)), is_union_all(union_all) {
+	}
+	const vector<Branch> &Branches() const {
+		return branches;
+	}
+	bool IsUnionAll() const {
+		return is_union_all;
 	}
 	string ToQuery(SqlDialect dialect) override;
 };
@@ -488,6 +514,9 @@ class DelimGetNode : public CteNode {
 
 public:
 	~DelimGetNode() override = default;
+	const string &SourceCteName() const {
+		return source_cte_name;
+	}
 	DelimGetNode(const size_t index, vector<string> cte_column_names, string _source_cte_name,
 	             vector<string> _source_cols)
 	    : CteNode(index, "t" + std::to_string(index) + "_scan", std::move(cte_column_names)),
@@ -533,7 +562,7 @@ public:
 /// instead. Always named "block_N".
 class MergedSelectNode : public CteNode {
 	vector<string> select_exprs;      ///< Raw SELECT expressions; output names are in cte_column_list.
-	string from_clause;               ///< Table reference or child CTE name.
+	SelectSource from;                ///< Table reference or child CTE name.
 	vector<string> where_conditions;  ///< Folded WHERE conditions (ANDed, each parenthesized).
 	vector<string> having_conditions; ///< Folded HAVING conditions (ANDed, each parenthesized).
 	string group_by_text;             ///< Folded GROUP BY body, or empty.
@@ -545,16 +574,18 @@ public:
 	~MergedSelectNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
 	MergedSelectNode(const size_t index, vector<string> cte_column_names, vector<string> _select_exprs,
-	                 string _from_clause, vector<string> _where_conditions, vector<string> _having_conditions,
+	                 SelectSource _from, vector<string> _where_conditions, vector<string> _having_conditions,
 	                 string _group_by_text, vector<string> _order_items, string _limit_str, string _offset_str)
 	    : CteNode(index, "t" + std::to_string(index) + "_block", std::move(cte_column_names)),
-	      select_exprs(std::move(_select_exprs)), from_clause(std::move(_from_clause)),
+	      select_exprs(std::move(_select_exprs)), from(std::move(_from)),
 	      where_conditions(std::move(_where_conditions)), having_conditions(std::move(_having_conditions)),
 	      group_by_text(std::move(_group_by_text)), order_items(std::move(_order_items)),
 	      limit_str(std::move(_limit_str)), offset_str(std::move(_offset_str)) {
 	}
 	string ToQuery(SqlDialect dialect) override;
 };
+
+enum class CteLayout : uint8_t { FLAT, SCOPED };
 
 /// The complete CTE list: an ordered list of CTE nodes + one final (root) node.
 /// Calling ToQuery() serializes the whole thing into a single SQL string.
@@ -578,7 +609,8 @@ public:
 	/// If `use_newlines` is true, the string uses newlines between CTEs for readability.
 	/// If `output_names` is provided, use them for the final SELECT column aliases
 	/// (overriding the default CTE-derived names).
-	string ToQuery(bool use_newlines, const vector<string> &output_names = {});
+	/// SCOPED places DuckDB blocks inside UNION ALL and decorrelated subquery scopes.
+	string ToQuery(bool use_newlines, const vector<string> &output_names = {}, CteLayout layout = CteLayout::FLAT);
 };
 
 } // namespace duckdb

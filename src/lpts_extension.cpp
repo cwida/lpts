@@ -522,7 +522,7 @@ static string LptsPragmaFunction(ClientContext &context, const FunctionParameter
 	SqlDialect dialect = ReadDialect(context);
 	auto ast = LogicalPlanToAst(context, plan, dialect);
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
-	string result_sql = cte_list->ToQuery(true);
+	string result_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
 	// Return a substitute query that displays the result
 	string escaped = EscapeSingleQuotes(result_sql);
@@ -570,7 +570,7 @@ static unique_ptr<FunctionData> LptsTableBind(ClientContext &context, TableFunct
 	auto ast = LogicalPlanToAst(context, plan, dialect);
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
 
-	return BindSingleSqlResult(cte_list->ToQuery(true), return_types, names);
+	return BindSingleSqlResult(cte_list->ToQuery(true, {}, CteLayout::SCOPED), return_types, names);
 }
 
 static unique_ptr<FunctionData> LptsNormalizeTableBind(ClientContext &context, TableFunctionBindInput &input,
@@ -855,7 +855,7 @@ static void LptsExplainSqlOptimize(OptimizerExtensionInput &input, unique_ptr<Lo
 	SqlDialect dialect = ReadDialect(input.context);
 	auto ast = LogicalPlanToAst(input.context, inner_plan, dialect);
 	auto cte_list = AstToCteList(*ast, dialect);
-	string sql = cte_list->ToQuery(true);
+	string sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
 	vector<LogicalType> types {LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto collection = make_uniq<ColumnDataCollection>(input.context, types);
@@ -1499,7 +1499,7 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		auto ast = LogicalPlanToAst(input.context, orig_for_lpts, dialect);
 		has_recursive_cte = has_recursive_cte || (dialect == SqlDialect::DUCKDB && AstHasRecursiveCte(*ast));
 		auto cte_list = AstToCteList(*ast, dialect);
-		rewritten_sql = cte_list->ToQuery(true);
+		rewritten_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 		rewrite_stage = CheckRewriteStage::REWRITTEN_REPLAN;
 		// Compare two normally optimized executions. Translation still uses the
 		// reusable, data-independent plan above.
