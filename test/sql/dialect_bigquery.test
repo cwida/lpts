@@ -149,10 +149,14 @@ FROM lpts_query($$SELECT id FROM quoted_identifier_lit WHERE "a\`t0_id" = 't0_id
 true
 
 query I
-SELECT contains(sql, $$['x', CAST(NULL AS STRING)]$$)
-FROM lpts_query($$SELECT ['x', NULL] AS xs$$);
+SELECT contains(sql, 'CAST(NULL AS STRING)') FROM lpts_query('SELECT NULL::VARCHAR AS x');
 ----
 true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT ['x', NULL] AS xs$$);
+----
+BigQuery cannot return arrays with NULL elements
 
 query I
 SELECT contains(sql, $$ARRAY<STRING>[]$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
@@ -164,19 +168,48 @@ SELECT sql FROM lpts_query($$SELECT [['x']] AS v$$);
 ----
 BigQuery does not support arrays of arrays
 
-query I
-SELECT contains(sql, 'CAST(NULL AS ARRAY<FLOAT64>)') FROM lpts_query('SELECT NULL::DOUBLE[]');
+statement error
+SELECT sql FROM lpts_query('SELECT NULL::DOUBLE[]');
 ----
-true
+BigQuery returns NULL arrays as empty arrays
 
 query II
-SELECT contains(sql, 'CAST(NULL AS ARRAY<NUMERIC>)'), contains(sql, 'CAST(NULL AS ARRAY<BIGNUMERIC>)')
-FROM lpts_query('SELECT NULL::DECIMAL(8,2)[], NULL::DECIMAL(38,2)[]');
+SELECT contains(sql, 'ARRAY<FLOAT64>[] AS `ds`'), contains(sql, 'ARRAY<FLOAT64>[] AS `fs`')
+FROM lpts_query('SELECT []::DOUBLE[] AS ds, []::FLOAT[] AS `fs`');
 ----
 true	true
 
+query IIII
+SELECT contains(sql, 'ARRAY<NUMERIC>[] AS `small`'), contains(sql, 'ARRAY<BIGNUMERIC>[] AS `wide`'),
+       contains(sql, 'ARRAY<NUMERIC>[] AS `scale_9`'), contains(sql, 'ARRAY<BIGNUMERIC>[] AS `scale_10`')
+FROM lpts_query('SELECT []::DECIMAL(8,2)[] AS small, []::DECIMAL(38,2)[] AS wide,
+                        []::DECIMAL(38,9)[] AS scale_9, []::DECIMAL(38,10)[] AS `scale_10`');
+----
+true	true	true	true
+
+statement ok
+CREATE TABLE binary32_casts (i INTEGER);
+
+statement ok
+INSERT INTO binary32_casts VALUES (16777217);
+
+statement error
+SELECT sql FROM lpts_query('SELECT CAST(i AS FLOAT) FROM binary32_casts');
+----
+BigQuery has no single-precision floating-point cast
+
+query I
+SELECT contains(sql, 'CAST(i AS FLOAT64)') FROM lpts_query('SELECT CAST(i AS DOUBLE) FROM binary32_casts');
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
+
+query II
+SELECT CAST(i AS FLOAT)::INTEGER, CAST(i AS DOUBLE)::INTEGER FROM binary32_casts;
+----
+16777216	16777217
 
 statement ok
 SET lpts_check = false;

@@ -286,10 +286,11 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::BIGINT:
 		return "BIGINT";
 	case LogicalTypeId::FLOAT:
-		if (dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES) {
-			return "REAL";
+		if (dialect == SqlDialect::BIGQUERY) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+			                        "BigQuery has no single-precision floating-point cast");
 		}
-		return dialect == SqlDialect::BIGQUERY ? "FLOAT64" : "FLOAT";
+		return dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES ? "REAL" : "FLOAT";
 	case LogicalTypeId::DOUBLE:
 		if (dialect == SqlDialect::POSTGRES) {
 			return "DOUBLE PRECISION";
@@ -324,6 +325,9 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 
 // An array literal's type annotation does not translate an ordinary DuckDB cast.
 static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
+	if (dialect == SqlDialect::BIGQUERY && type.id() == LogicalTypeId::FLOAT) {
+		return "FLOAT64";
+	}
 	if (dialect == SqlDialect::BIGQUERY && type.id() == LogicalTypeId::DECIMAL) {
 		const auto scale = DecimalType::GetScale(type);
 		const auto integer_digits = DecimalType::GetWidth(type) - scale;
@@ -393,6 +397,11 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		if (dialect == SqlDialect::SPARK && value.type().id() == LogicalTypeId::HUGEINT) {
 			return "CAST(NULL AS DECIMAL(38,0))";
 		}
+		if (dialect == SqlDialect::BIGQUERY &&
+		    (value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY)) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "BigQuery returns NULL arrays as empty arrays");
+		}
 		return "CAST(NULL AS " + RenderLiteralType(value.type(), dialect) + ")";
 	}
 	switch (value.type().id()) {
@@ -407,6 +416,10 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		vector<string> elements;
 		elements.reserve(children.size());
 		for (const auto &child : children) {
+			if (dialect == SqlDialect::BIGQUERY && child.IsNull()) {
+				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+				                        "BOUND_CONSTANT", "BigQuery cannot return arrays with NULL elements");
+			}
 			elements.push_back(RenderValueForDialect(child, dialect));
 		}
 		const auto joined = StringUtil::Join(elements, ", ");
