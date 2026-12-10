@@ -250,6 +250,32 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		return type.ToString();
 	}
 	switch (type.id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY: {
+		const auto &child_type = NestedSequenceChildType(type);
+		auto child = RenderCastTargetType(child_type, dialect);
+		switch (dialect) {
+		case SqlDialect::BIGQUERY:
+			if (child_type.id() == LogicalTypeId::LIST || child_type.id() == LogicalTypeId::ARRAY) {
+				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+				                        "BigQuery does not support arrays of arrays");
+			}
+			return "ARRAY<" + child + ">";
+		case SqlDialect::SPARK:
+		case SqlDialect::HIVE:
+			return "ARRAY<" + child + ">";
+		case SqlDialect::POSTGRES:
+			return child + "[]";
+		case SqlDialect::FELDERA:
+			return child + " ARRAY";
+		case SqlDialect::TRINO_PRESTO:
+			return "ARRAY(" + child + ")";
+		default:
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+			                        "no verified target dialect array type mapping");
+		}
+		break;
+	}
 	case LogicalTypeId::BOOLEAN:
 		return "BOOLEAN";
 	case LogicalTypeId::TINYINT:
@@ -295,6 +321,7 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		                        "no verified target dialect cast type mapping");
 		return type.ToString();
 	}
+	return type.ToString();
 }
 
 static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
@@ -351,13 +378,20 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 			elements.push_back(RenderValueForDialect(child, dialect));
 		}
 		const auto joined = StringUtil::Join(elements, ", ");
-		if (dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::REDSHIFT) {
-			return "array(" + joined + ")";
+		const bool call =
+		    dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::REDSHIFT;
+		const bool array_keyword =
+		    dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::FELDERA;
+		auto literal = call ? "array(" + joined + ")" : (array_keyword ? "ARRAY[" : "[") + joined + "]";
+		if (children.empty()) {
+			if (dialect == SqlDialect::BIGQUERY) {
+				return RenderCastTargetType(value.type(), dialect) + literal;
+			}
+			if (array_keyword || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE) {
+				return "CAST(" + literal + " AS " + RenderCastTargetType(value.type(), dialect) + ")";
+			}
 		}
-		if (dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::FELDERA) {
-			return "ARRAY[" + joined + "]";
-		}
-		return "[" + joined + "]";
+		return literal;
 	}
 	case LogicalTypeId::DATE:
 		return "DATE " + DialectQuoteString(value.ToString(), dialect);

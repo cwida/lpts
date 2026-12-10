@@ -316,6 +316,21 @@ SELECT sql FROM lpts_query($$SELECT {'v': 'a' || chr(0) || 'b'} AS s$$);
 ----
 LPTS_UNSUPPORTED_LITERAL
 
+query I
+SELECT contains(sql, $$CAST(ARRAY[] AS VARCHAR[])$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
+----
+true
+
+# A long IN list is materialized into a chunk and must use the same literal validation.
+statement ok
+CREATE TABLE nul_chunk(v STRUCT(a VARCHAR));
+
+statement error
+SELECT sql FROM lpts_query($$SELECT v FROM nul_chunk
+WHERE v IN ({'a': 'a' || chr(0) || 'b'}, {'a':'c'}, {'a':'d'}, {'a':'e'}, {'a':'f'}, {'a':'g'})$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

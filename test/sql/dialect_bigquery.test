@@ -154,6 +154,11 @@ FROM lpts_query($$SELECT ['x', NULL] AS xs$$);
 ----
 true
 
+query I
+SELECT contains(sql, $$ARRAY<STRING>[]$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 
