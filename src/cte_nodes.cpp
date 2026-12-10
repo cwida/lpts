@@ -970,6 +970,11 @@ class ParsedCteDepth {
 			auto &recursive = node.Cast<RecursiveCTENode>();
 			Add(recursive.left.get(), context);
 			Add(recursive.right.get(), context);
+		} else if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
+			auto &insert = node.Cast<InsertQueryNode>();
+			if (insert.select_statement) {
+				Add(insert.select_statement->node.get(), context);
+			}
 		}
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
 		    node, [&](unique_ptr<ParsedExpression> &expression) { Add(expression.get(), context); });
@@ -1060,8 +1065,12 @@ public:
 
 } // namespace
 
-void CheckLptsParsedCteDepth(QueryNode &query) {
-	ParsedCteDepth().Check(query);
+void CheckLptsParsedCteDepth(SQLStatement &statement) {
+	if (statement.type == StatementType::INSERT_STATEMENT) {
+		ParsedCteDepth().Check(*statement.Cast<InsertStatement>().node);
+		return;
+	}
+	ParsedCteDepth().Check(*statement.Cast<SelectStatement>().node);
 }
 
 void CheckLptsSqlNesting(const string &sql) {
@@ -2071,10 +2080,10 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	}
 	if (check_depth) {
 		CheckLptsSqlNesting(sql);
-		if (wrap_recursive_result) {
+		if (has_recursive_cte) {
 			auto parser = Parser::GetBuiltinParser();
 			parser.ParseQuery(sql);
-			CheckLptsParsedCteDepth(*parser.statements[0]->Cast<SelectStatement>().node);
+			CheckLptsParsedCteDepth(*parser.statements[0]);
 		}
 	}
 	return sql;

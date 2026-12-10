@@ -615,7 +615,7 @@ enum class CteLayout : uint8_t { FLAT, SCOPED };
 /// Verify the nesting of the complete DuckDB statement before replanning it.
 void CheckLptsSqlNesting(const string &sql);
 /// Verify WITH scopes and CTE dependency chains in parsed recursive SQL before binding it.
-void CheckLptsParsedCteDepth(QueryNode &query);
+void CheckLptsParsedCteDepth(SQLStatement &statement);
 
 /// The complete CTE list: an ordered list of CTE nodes + one final (root) node.
 /// Calling ToQuery() serializes the whole thing into a single SQL string.

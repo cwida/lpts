@@ -484,7 +484,7 @@ static unique_ptr<LogicalOperator> PlanQuery(ClientContext &context, const strin
 		throw ParserException("Failed to parse query: %s", normalized);
 	}
 	if (check_cte_depth) {
-		CheckLptsParsedCteDepth(*parser.statements[0]->Cast<SelectStatement>().node);
+		CheckLptsParsedCteDepth(*parser.statements[0]);
 	}
 	PreserveCurrentTimestampCalls(*parser.statements[0]);
 	LptsPlanningScope planning_scope;

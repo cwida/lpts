@@ -221,6 +221,23 @@ SELECT sql FROM lpts_query(getvariable('recursive_chain') || getvariable('recurs
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
 
+# INSERT uses the same budget even without the recursive SELECT result wrapper.
+statement ok
+CREATE TABLE recursive_sink (n INTEGER);
+
+query I
+SELECT contains(sql, 'INSERT INTO')
+FROM lpts_query('INSERT INTO recursive_sink ' || getvariable('recursive_chain') ||
+                getvariable('recursive_chain_term') || ') SELECT n FROM seq');
+----
+true
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink ' || getvariable('recursive_chain') ||
+                           getvariable('recursive_chain_locals'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
+
 statement ok
 RESET lpts_merge_pipeline;
 
