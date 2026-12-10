@@ -272,6 +272,8 @@ private:
 	struct InlineStep {
 		std::map<TableIndex, string> delim_sources;
 		vector<string> cte_reads;
+		idx_t with_depth = 0;
+		idx_t max_with_depth = 0;
 	};
 
 	string AstToInlineSQL(const AstNode &ast_node, InlineStep &step) {
@@ -279,6 +281,8 @@ private:
 		if (type == "MaterializedCte") {
 			const auto &mat = static_cast<const AstMaterializedCteNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 2);
+			step.with_depth++;
+			step.max_with_depth = MaxValue(step.max_with_depth, step.with_depth);
 			const string body_sql = AstToInlineSQL(*ast_node.children[0], step);
 			const auto body_columns = ast_node.children[0]->OutputColumnNames();
 			const string local_name = "__lpts_step_cte_" + std::to_string(mat.cte_table_index.index);
@@ -295,6 +299,7 @@ private:
 			} else {
 				cte_index_to_body_info.erase(mat.cte_table_index);
 			}
+			step.with_depth--;
 			return "WITH " + local_name + " (" + VecToSeparatedList(body_columns) + ") AS " +
 			       (mat.force_materialization ? "MATERIALIZED " : "") + "(" + body_sql + ") SELECT * FROM (" +
 			       outer_sql + ")";
@@ -1127,7 +1132,7 @@ private:
 			// 5. Push the RecursiveCteNode and mark the list as recursive.
 			cte_nodes.push_back(make_uniq<RecursiveCteNode>(rec_index, stripped_cols, anchor_cte_name, anchor_lpts_cols,
 			                                                std::move(recursive_step_sql), std::move(step.cte_reads),
-			                                                rec.union_all));
+			                                                step.max_with_depth, rec.union_all));
 			has_recursive_cte = true;
 
 			// 6. Return a GetNode that maps the recursive CTE's exposed column names (stripped)

@@ -322,31 +322,37 @@ string RenderCteHeader(const string &name, const vector<string> &cols, bool mate
 	return s.str();
 }
 
-/// Apply a column-token rename map to every string in a SelectParts (in place).
+/// Visit every SQL fragment of a SelectParts; only FROM starts with a relation.
+template <class CALLBACK>
+void VisitSelectFragments(SelectParts &p, CALLBACK &&callback) {
+	for (auto &e : p.select_exprs) {
+		callback(e, false);
+	}
+	callback(p.select_hint, false);
+	VisitSelectSources(p, [&](SelectSource &source) { callback(source.sql, true); });
+	if (p.join) {
+		callback(p.join->condition, false);
+	}
+	for (auto &c : p.where_conds) {
+		callback(c, false);
+	}
+	callback(p.group_by, false);
+	for (auto &c : p.having_conds) {
+		callback(c, false);
+	}
+	for (auto &o : p.order_items) {
+		callback(o, false);
+	}
+	callback(p.limit, false);
+	callback(p.offset, false);
+}
+
+/// Apply a column-token rename map to every SQL fragment.
 void RenameParts(SelectParts &p, const unordered_map<string, string> &m) {
 	if (m.empty()) {
 		return;
 	}
-	for (auto &e : p.select_exprs) {
-		e = SubstituteColumnTokens(e, m);
-	}
-	p.select_hint = SubstituteColumnTokens(p.select_hint, m);
-	VisitSelectSources(p, [&](SelectSource &source) { source.sql = SubstituteColumnTokens(source.sql, m); });
-	if (p.join) {
-		p.join->condition = SubstituteColumnTokens(p.join->condition, m);
-	}
-	for (auto &c : p.where_conds) {
-		c = SubstituteColumnTokens(c, m);
-	}
-	p.group_by = SubstituteColumnTokens(p.group_by, m);
-	for (auto &c : p.having_conds) {
-		c = SubstituteColumnTokens(c, m);
-	}
-	for (auto &o : p.order_items) {
-		o = SubstituteColumnTokens(o, m);
-	}
-	p.limit = SubstituteColumnTokens(p.limit, m);
-	p.offset = SubstituteColumnTokens(p.offset, m);
+	VisitSelectFragments(p, [&](string &fragment, bool) { fragment = SubstituteColumnTokens(fragment, m); });
 }
 
 struct CteRead {
@@ -393,6 +399,168 @@ vector<CteRead> CollectCteReads(const PreparedCte &entry, SqlDialect dialect) {
 		}
 	}
 	return reads;
+}
+
+template <class CALLBACK>
+void VisitIdentifierTokenPositions(const string &sql, CALLBACK &&callback) {
+	for (idx_t i = 0; i < sql.size();) {
+		idx_t end;
+		if (TryReadSkippableSqlSpan(sql, i, end)) {
+			i = end;
+			continue;
+		}
+		if (!IsIdentStart(sql[i])) {
+			i++;
+			continue;
+		}
+		const idx_t start = i++;
+		while (i < sql.size() && IsIdentPart(sql[i])) {
+			i++;
+		}
+		callback(sql.substr(start, i - start), start, i);
+	}
+}
+
+enum class CteReferenceKind : uint8_t { QUALIFIER, RELATION, OTHER };
+
+/// Classify an identifier occurrence: `name.col` qualifies a column, a name right after FROM or JOIN (or at the start
+/// of a FROM clause) reads the relation, and anything else (an alias, a column of the same name) is neither.
+CteReferenceKind ClassifyCteReference(const string &sql, idx_t start, idx_t end, bool starts_from_clause) {
+	idx_t next = end;
+	while (next < sql.size() && std::isspace(static_cast<unsigned char>(sql[next]))) {
+		next++;
+	}
+	if (next < sql.size() && sql[next] == '.') {
+		return CteReferenceKind::QUALIFIER;
+	}
+	idx_t word_end = start;
+	while (word_end > 0 && std::isspace(static_cast<unsigned char>(sql[word_end - 1]))) {
+		word_end--;
+	}
+	if (word_end == 0) {
+		return starts_from_clause ? CteReferenceKind::RELATION : CteReferenceKind::OTHER;
+	}
+	idx_t word_start = word_end;
+	while (word_start > 0 && std::isalpha(static_cast<unsigned char>(sql[word_start - 1]))) {
+		word_start--;
+	}
+	if (word_start > 0 && (std::isalnum(static_cast<unsigned char>(sql[word_start - 1])) ||
+	                       sql[word_start - 1] == '_' || sql[word_start - 1] == '"')) {
+		return CteReferenceKind::OTHER;
+	}
+	const string word = sql.substr(word_start, word_end - word_start);
+	return word == "FROM" || word == "JOIN" ? CteReferenceKind::RELATION : CteReferenceKind::OTHER;
+}
+
+struct CteReferenceCounts {
+	idx_t relation = 0;
+	idx_t other = 0;
+};
+
+void CountRelationReferences(const string &sql, bool starts_from_clause, const unordered_set<string> &cte_names,
+                             unordered_map<string, CteReferenceCounts> &counts) {
+	VisitIdentifierTokenPositions(sql, [&](const string &token, idx_t start, idx_t end) {
+		if (cte_names.find(token) == cte_names.end()) {
+			return;
+		}
+		switch (ClassifyCteReference(sql, start, end, starts_from_clause)) {
+		case CteReferenceKind::RELATION:
+			counts[token].relation++;
+			break;
+		case CteReferenceKind::OTHER:
+			counts[token].other++;
+			break;
+		case CteReferenceKind::QUALIFIER:
+			break;
+		}
+	});
+}
+
+/// Replace each relation reference to a name in `derived_tables` with its derived-table SQL. Qualifiers keep working
+/// because the derived table keeps the CTE name as its alias.
+string SubstituteDerivedTables(const string &sql, bool starts_from_clause,
+                               const unordered_map<string, string> &derived_tables) {
+	string result;
+	idx_t copied = 0;
+	VisitIdentifierTokenPositions(sql, [&](const string &token, idx_t start, idx_t end) {
+		auto entry = derived_tables.find(token);
+		if (entry == derived_tables.end() ||
+		    ClassifyCteReference(sql, start, end, starts_from_clause) != CteReferenceKind::RELATION) {
+			return;
+		}
+		result.append(sql, copied, start - copied);
+		result += entry->second;
+		copied = end;
+	});
+	if (copied == 0) {
+		return sql;
+	}
+	result.append(sql, copied, string::npos);
+	return result;
+}
+
+// Keep the flat renderer's compaction for plans without local UNION or correlation scopes.
+// A bespoke SQL body can only accept an aliased derived table at a verified relation position.
+unordered_set<string> CompactFlatWithList(vector<PreparedCte> &prepared, const string &final_child,
+                                          const unordered_map<string, idx_t> &read_counts) {
+	// DuckDB binds every CTE of one WITH list as another nested plan node, so a few hundred CTEs exhaust a 1 MB
+	// stack in the planner even when each CTE depends on only a handful of others. A long list therefore renders
+	// each CTE read once as a derived table at that read, which nests only as deep as its real dependencies (the
+	// depth boundaries above stay CTEs). DuckDB inlines a CTE read once in the same way, so the plan is unchanged.
+	constexpr idx_t MAX_WITH_LIST_CTES = 64;
+	unordered_set<string> derived_table_ctes;
+	if (prepared.size() <= MAX_WITH_LIST_CTES) {
+		return derived_table_ctes;
+	}
+	unordered_set<string> known_cte_names;
+	for (const auto &entry : prepared) {
+		known_cte_names.insert(entry.node->cte_name);
+	}
+	unordered_map<string, CteReferenceCounts> counts;
+	for (auto &consumer : prepared) {
+		if (consumer.has_select_parts) {
+			VisitSelectFragments(consumer.select_parts, [&](string &fragment, bool starts_from_clause) {
+				CountRelationReferences(fragment, starts_from_clause, known_cte_names, counts);
+			});
+		} else {
+			CountRelationReferences(consumer.body, false, known_cte_names, counts);
+		}
+	}
+	unordered_map<string, string> derived_tables;
+	for (auto &entry : prepared) {
+		// Dependencies come first in the list, so every derived table read here is already complete.
+		if (!derived_tables.empty()) {
+			if (entry.has_select_parts) {
+				VisitSelectFragments(entry.select_parts, [&](string &fragment, bool starts_from_clause) {
+					fragment = SubstituteDerivedTables(fragment, starts_from_clause, derived_tables);
+				});
+			} else {
+				entry.body = SubstituteDerivedTables(entry.body, false, derived_tables);
+			}
+		}
+		const auto &name = entry.node->cte_name;
+		auto reads = read_counts.find(name);
+		auto count = counts.find(name);
+		if (entry.materialized || name == final_child || reads == read_counts.end() || reads->second != 1 ||
+		    count == counts.end() || count->second.relation != 1 || count->second.other != 0) {
+			continue;
+		}
+		vector<string> cols;
+		for (const auto &c : entry.node->cte_column_list) {
+			cols.push_back(QuoteIdentifier(c));
+		}
+		const auto body =
+		    entry.has_select_parts ? RenderSelectPretty(entry.select_parts, {}, 0, SqlDialect::DUCKDB) : entry.body;
+		string derived = "(" + body + ") AS " + name;
+		if (!cols.empty()) {
+			derived += " (" + VecToSeparatedList(cols) + ")";
+		}
+		derived_tables.emplace(name, std::move(derived));
+		derived_table_ctes.insert(name);
+	}
+	LPTS_DEBUG_PRINT("[LPTS-CTE] Rendered " + std::to_string(derived_table_ctes.size()) + " of " +
+	                 std::to_string(prepared.size()) + " CTEs as derived tables");
+	return derived_table_ctes;
 }
 
 template <class RENDER_BRANCH>
@@ -474,12 +642,15 @@ class QueryScopes {
 
 public:
 	QueryScopes(const vector<PreparedCte> &prepared, const string &final_child,
-	            const unordered_map<string, idx_t> &read_counts, bool enable, bool can_inline)
+	            const unordered_map<string, idx_t> &read_counts, bool enable, bool can_inline,
+	            const unordered_set<string> &derived_table_ctes)
 	    : scopes(enable ? prepared.size() + 1 : 1), owners(prepared.size(), DConstants::INVALID_INDEX),
 	      branch_starts(prepared.size(), 0), source_use(prepared.size(), false), inlined(prepared.size(), false) {
 		if (!enable) {
 			for (idx_t i = 0; i < prepared.size(); i++) {
-				scopes[0].definitions.push_back(i);
+				if (!derived_table_ctes.count(prepared[i].node->cte_name)) {
+					scopes[0].definitions.push_back(i);
+				}
 			}
 			return;
 		}
@@ -552,15 +723,16 @@ public:
 		scopes[0].definitions.pop_back();
 	}
 
-	void CheckDepth(const vector<PreparedCte> &prepared, idx_t enclosing_ctes) const {
+	void CheckDepth(const vector<PreparedCte> &prepared, idx_t enclosing_ctes, idx_t recursive_step_ctes) const {
 		// DuckDB binds a WITH scope as nested plan nodes, including independent siblings.
 		// It also binds referenced definitions lazily, so narrow scopes can still form a long chain.
 		// Calibrated against a 1 MiB stack with independent definitions and linear CTE dependencies.
 		constexpr idx_t MAX_WITH_PATH_CTES = 640;
 		constexpr idx_t MAX_CTE_CHAIN = 160;
-		if (prepared.size() + enclosing_ctes > MAX_WITH_PATH_CTES) {
+		const auto extra_with_ctes = enclosing_ctes + recursive_step_ctes;
+		if (prepared.size() + extra_with_ctes > MAX_WITH_PATH_CTES) {
 			for (idx_t scope = 0; scope < scopes.size(); scope++) {
-				idx_t path_ctes = scopes[scope].definitions.size() + enclosing_ctes;
+				idx_t path_ctes = scopes[scope].definitions.size() + extra_with_ctes;
 				for (idx_t parent = scope; parent != 0;) {
 					parent = scopes[parent].parent;
 					path_ctes += scopes[parent].definitions.size();
@@ -1592,7 +1764,12 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 
-	QueryScopes scopes(prepared, final_child_name, reference_counts, scope_queries, plan_is_repeatable);
+	unordered_set<string> derived_table_ctes;
+	if (!scope_queries && !has_recursive_cte && dialect == SqlDialect::DUCKDB) {
+		derived_table_ctes = CompactFlatWithList(prepared, final_child_name, reference_counts);
+	}
+	QueryScopes scopes(prepared, final_child_name, reference_counts, scope_queries, plan_is_repeatable,
+	                   derived_table_ctes);
 	LPTS_DEBUG_PRINT("[LPTS-CTE] " + std::to_string(scopes.Definitions(0).size()) + " top-level CTEs after placement");
 
 	// Inline the last CTE as the final SELECT when possible: instead of emitting it as a CTE and
@@ -1613,7 +1790,16 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	const bool check_depth = layout == CteLayout::SCOPED && dialect == SqlDialect::DUCKDB;
 	const bool wrap_recursive_result = has_recursive_cte && dialect == SqlDialect::DUCKDB && fr;
 	if (check_depth) {
-		scopes.CheckDepth(prepared, enclosing_ctes + wrap_recursive_result);
+		idx_t recursive_step_ctes = 0;
+		if (has_recursive_cte) {
+			// Recursive lists stay flat. All step-local WITH scopes sit under the top-level list.
+			for (const auto &entry : prepared) {
+				if (auto *recursive = dynamic_cast<const RecursiveCteNode *>(entry.node)) {
+					recursive_step_ctes = MaxValue(recursive_step_ctes, recursive->StepWithDepth());
+				}
+			}
+		}
+		scopes.CheckDepth(prepared, enclosing_ctes + wrap_recursive_result, recursive_step_ctes);
 	}
 	const size_t emit_count = inline_last ? prepared.size() - 1 : prepared.size();
 
