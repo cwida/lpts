@@ -5,14 +5,14 @@ EXT_NAME=lpts
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 OVERRIDE_GIT_DESCRIBE?=v2.0.1
 
-# Temporary diagnostic branch: isolate the Windows stack overflow with the normal MSVC build.
-ifeq ($(DUCKDB_PLATFORM),windows_amd64)
-TEST_RUNNER_SCRIPT := .github/diagnose_lpts_windows.py
-T := test/sql/cte.test
-endif
-
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
+
+# Temporary diagnostic branch: isolate the Windows stack overflow with the normal MSVC build.
+ifeq ($(DUCKDB_PLATFORM),windows_amd64)
+test_release:
+	python3 .github/diagnose_lpts_windows.py ./build/release/test/unittest
+endif
 
 # ------------------------------------------------------------------------------------------------
 # DuckDB sqllogic corpus through LPTS (round-trip coverage gate).
