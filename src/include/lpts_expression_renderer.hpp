@@ -39,6 +39,7 @@ public:
 	                      string &result) const;
 
 	static bool ExpressionContainsColumnRef(const Expression &expr);
+	static bool IsCountStar(const string &name, idx_t argument_count);
 	static string QuantileArgument(const BoundAggregateExpression &aggregate, bool force_list = false,
 	                               bool preserve_type = false);
 	// True when the quantile was bound descending (`WITHIN GROUP (ORDER BY x DESC)`, or a negative quantile
