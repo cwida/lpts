@@ -171,11 +171,16 @@ SELECT length(regexp_extract_all(getvariable('wide_union_sql'), '(?m)^t[0-9]+_[a
 ----
 true	255
 
+# Evaluate each wide plan on its own before comparing the two bags.
+statement ok
+CREATE TEMP TABLE wide_original AS FROM query(getvariable('wide_union'));
+
+statement ok
+CREATE TEMP TABLE wide_rewritten AS FROM query(getvariable('wide_union_sql'));
+
 query II
-WITH rewritten AS (FROM query(getvariable('wide_union_sql'))),
-     original AS (FROM query(getvariable('wide_union')))
-SELECT (SELECT count(*) FROM (FROM rewritten EXCEPT ALL FROM original)),
-       (SELECT count(*) FROM (FROM original EXCEPT ALL FROM rewritten));
+SELECT (SELECT count(*) FROM (FROM wide_rewritten EXCEPT ALL FROM wide_original)),
+       (SELECT count(*) FROM (FROM wide_original EXCEPT ALL FROM wide_rewritten));
 ----
 0	0
 
@@ -196,11 +201,15 @@ SELECT length(regexp_extract_all(getvariable('joined_union_sql'), '(?m)^t[0-9]+_
 ----
 1	256
 
+statement ok
+CREATE TEMP TABLE joined_original AS FROM query(getvariable('joined_union'));
+
+statement ok
+CREATE TEMP TABLE joined_rewritten AS FROM query(getvariable('joined_union_sql'));
+
 query II
-WITH rewritten AS (FROM query(getvariable('joined_union_sql'))),
-     original AS (FROM query(getvariable('joined_union')))
-SELECT (SELECT count(*) FROM (FROM rewritten EXCEPT ALL FROM original)),
-       (SELECT count(*) FROM (FROM original EXCEPT ALL FROM rewritten));
+SELECT (SELECT count(*) FROM (FROM joined_rewritten EXCEPT ALL FROM joined_original)),
+       (SELECT count(*) FROM (FROM joined_original EXCEPT ALL FROM joined_rewritten));
 ----
 0	0
 
