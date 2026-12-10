@@ -158,6 +158,11 @@ SELECT sql FROM lpts_query($$SELECT ['x', NULL] AS xs$$);
 ----
 BigQuery cannot return arrays with NULL elements
 
+statement error
+SELECT sql FROM lpts_query($$SELECT xs FROM (VALUES (['x', NULL]), (['c'])) t(xs) WHERE xs <> ['d']$$);
+----
+BigQuery cannot return arrays with NULL elements
+
 query I
 SELECT contains(sql, $$ARRAY<STRING>[]$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
 ----
