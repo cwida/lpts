@@ -663,7 +663,9 @@ bool LptsExpressionRenderer::RenderStructExtractPath(const string &base_expressi
 			}
 			field_name = StructType::GetChildName(current_type, field_position).GetIdentifierName();
 			current_type = child_types[field_position].second;
-			expression = "struct_extract(" + expression + ", '" + EscapeSingleQuotes(field_name) + "')";
+			expression = UsesArrowLambdaSyntax(dialect)
+			                 ? "(" + expression + ")." + DialectQuoteIdent(field_name, dialect)
+			                 : "struct_extract(" + expression + ", '" + EscapeSingleQuotes(field_name) + "')";
 		} else {
 			field_name = child.GetFieldName();
 			expression += "['" + EscapeSingleQuotes(field_name) + "']";

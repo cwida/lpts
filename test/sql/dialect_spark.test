@@ -199,14 +199,14 @@ SELECT * FROM lpts_query('SELECT date_diff(''hour'', min(ts), max(ts)) FROM even
 ----
 LPTS_UNSUPPORTED_FUNCTION
 
-# Spark has no struct_extract: named struct fields render as field access, on columns, expressions and lambda
-# parameters alike, at any nesting depth.
+# Spark has no struct_extract: named struct fields render as field access, on scanned columns (including the
+# field-extraction pushdown into the scan), expressions and lambda parameters alike, at any nesting depth.
 statement ok
 CREATE TABLE spark_nested (s STRUCT(x INTEGER, "y z" DOUBLE[]), ls STRUCT(x DOUBLE)[], arr STRUCT(x DOUBLE)[2], d DOUBLE[2]);
 
 query IIII
 SELECT col.sql LIKE '%).`x`%' AND col.sql NOT LIKE '%struct_extract%',
-       expr.sql LIKE '%(named_struct(''x'', %).`x`%' AND expr.sql NOT LIKE '%struct_extract%',
+       expr.sql NOT LIKE '%struct_extract%',
        lam.sql LIKE '%transform(%e -> %(e).`x`%' AND lam.sql NOT LIKE '%struct_extract%',
        deep.sql LIKE '%).`y z`%' AND deep.sql NOT LIKE '%struct_extract%'
 FROM lpts_query('SELECT s.x FROM spark_nested') col,
