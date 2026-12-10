@@ -91,6 +91,59 @@ bool DialectUsesSingleQuotedTablePath(SqlDialect dialect) {
 	return dialect == SqlDialect::BIGQUERY;
 }
 
+bool DialectUsesBackslashStringEscapes(SqlDialect dialect) {
+	return dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::BIGQUERY ||
+	       dialect == SqlDialect::MYSQL_MARIADB || dialect == SqlDialect::SNOWFLAKE || dialect == SqlDialect::REDSHIFT;
+}
+
+string DialectQuoteString(const string &value, SqlDialect dialect) {
+	const bool backslash_escapes = DialectUsesBackslashStringEscapes(dialect);
+	const bool doubled_quote = !backslash_escapes || dialect == SqlDialect::MYSQL_MARIADB ||
+	                           dialect == SqlDialect::SNOWFLAKE || dialect == SqlDialect::REDSHIFT;
+	string result;
+	result.reserve(value.size() + 2);
+	result += '\'';
+	for (char c : value) {
+		if (c == '\'') {
+			result += doubled_quote ? "''" : "\\'";
+		} else if (c == '\\' && backslash_escapes) {
+			result += "\\\\";
+		} else if (c == '\n' && dialect == SqlDialect::BIGQUERY) {
+			result += "\\n";
+		} else if (c == '\r' && dialect == SqlDialect::BIGQUERY) {
+			result += "\\r";
+		} else {
+			result += c;
+		}
+	}
+	result += '\'';
+	return result;
+}
+
+idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect) {
+	if (pos >= sql.size() || (sql[pos] != '\'' && sql[pos] != '"')) {
+		return pos;
+	}
+	const char quote = sql[pos];
+	const bool backslash_escapes = quote == '\'' && DialectUsesBackslashStringEscapes(dialect);
+	idx_t i = pos + 1;
+	while (i < sql.size()) {
+		if (backslash_escapes && sql[i] == '\\') {
+			i += 2;
+			continue;
+		}
+		if (sql[i] == quote) {
+			if (i + 1 < sql.size() && sql[i + 1] == quote) {
+				i += 2;
+				continue;
+			}
+			return i + 1;
+		}
+		i++;
+	}
+	return sql.size();
+}
+
 string DialectQuoteIdent(const string &name, SqlDialect dialect) {
 	// A NUL byte cannot appear in a SQL string at all — the parser stops at it, no quoting can express
 	// it. Such identifiers (e.g. CSV headers from fuzzed files) are untranslatable.

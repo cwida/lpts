@@ -47,6 +47,24 @@ bool DialectUsesSchemaQualifiedTableNames(SqlDialect dialect);
 /// Return whether the dialect renders catalog/schema/table as one quoted path.
 bool DialectUsesSingleQuotedTablePath(SqlDialect dialect);
 
+/// Return whether backslash is an escape character inside single-quoted string literals:
+/// Spark, Hive, BigQuery, MySQL/MariaDB (default sql_mode), Snowflake and Redshift.
+/// In those dialects a literal backslash must be written `\\`.
+bool DialectUsesBackslashStringEscapes(SqlDialect dialect);
+
+/// Render `value` as a single-quoted string literal that denotes exactly `value` in the dialect.
+/// - DUCKDB / POSTGRES / FELDERA / TRINO_PRESTO: `'it''s'` (backslash is an ordinary character).
+/// - MYSQL_MARIADB / SNOWFLAKE / REDSHIFT: `'it''s'`, with `\` written as `\\`.
+/// - SPARK / HIVE / BIGQUERY: `'it\'s'`, with `\` written as `\\`. Spark and Hive read `''` as two adjacent
+///   literals that concatenate, and BigQuery rejects it. BigQuery also forbids a raw newline in a quoted
+///   literal, so newline and carriage return are written `\n` and `\r`.
+string DialectQuoteString(const string &value, SqlDialect dialect);
+
+/// If `sql[pos]` opens a single- or double-quoted token, return the position just past its closing quote
+/// (or `sql.size()` when unterminated); otherwise return `pos`. A doubled quote stays inside the token, and in a
+/// backslash-escaping dialect a backslash inside a single-quoted literal escapes the next character.
+idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect);
+
 /// Quote an identifier in the given dialect.
 /// - DUCKDB / POSTGRES: optionally `"name"` (DuckDB's `SQLIdentifier::ToString`).
 /// - SPARK / HIVE / BIGQUERY / MYSQL_MARIADB: always `` `name` `` (safe for reserved words and case).

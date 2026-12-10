@@ -386,3 +386,74 @@ true
 
 statement ok
 SET lpts_dialect = 'duckdb';
+
+# String literals. Spark treats backslash as the escape character inside a literal, and `''` is two adjacent
+# literals that Spark concatenates ('it''s' would read as 'its'). An embedded quote must render as \' and a
+# literal backslash as \\, in WHERE, CASE, function arguments, VALUES rows and named_struct field names.
+statement ok
+CREATE TABLE quote_lits (id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO quote_lits VALUES (1, 'it''s a \ path'), (2, 'x\y'), (3, 'plain'), (4, 'a'', t0_id, ''');
+
+statement ok
+SET lpts_check = true;
+
+# The same literals round-trip through LPTS in the DuckDB dialect.
+query IIT
+SELECT id, CASE WHEN note = 'x\y' THEN 1 ELSE 0 END AS hit, concat(note, '-''\') AS tagged
+FROM quote_lits WHERE note <> 'it''s a \ path' ORDER BY id;
+----
+2	1	x\y-'\
+3	0	plain-'\
+4	0	a', t0_id, '-'\
+
+query T
+SELECT v FROM (VALUES ('it''s \ v'), ('b')) t(v) ORDER BY v;
+----
+b
+it's \ v
+
+statement ok
+SET lpts_dialect = 'spark';
+
+# Quote only, backslash only, and both. The literal holding `t0_id` stays intact: the column de-prefixing pass
+# must lex \' as part of the literal, not as its end.
+query IIIIII
+SELECT contains(sql, $$!= ('it\'s a \\ path')$$),
+       contains(sql, $$= ('x\\y')$$),
+       contains(sql, $$concat(note, '-\'\\')$$),
+       contains(sql, $$!= ('a\', t0_id, \'')$$),
+       contains(sql, $$it''s$$) OR contains(sql, $$'-''$$),
+       contains(sql, $$a \ path$$)
+FROM lpts_query($$SELECT id, CASE WHEN note = 'x\y' THEN 1 ELSE 0 END AS hit, concat(note, '-''\') AS tagged
+FROM quote_lits WHERE note <> 'it''s a \ path' AND note <> 'a'', t0_id, ''' ORDER BY id$$);
+----
+true	true	true	true	false	false
+
+query II
+SELECT contains(sql, $$(VALUES ('it\'s \\ v'), ('b'))$$), contains(sql, $$''$$)
+FROM lpts_query($$SELECT v FROM (VALUES ('it''s \ v'), ('b')) t(v) WHERE v <> 'q'$$);
+----
+true	false
+
+query I
+SELECT contains(sql, $$named_struct('it\'s', id)$$) FROM lpts_query($$SELECT {'it''s': id} AS s FROM quote_lits$$);
+----
+true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+# DuckDB output keeps SQL-standard doubling and leaves a backslash alone.
+query IIII
+SELECT contains(sql, $$!= ('it''s a \ path')$$),
+       contains(sql, $$concat(note, '-''\')$$),
+       contains(sql, $$\\$$),
+       contains(sql, $$it\'s$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false	false
+
+statement ok
+SET lpts_check = false;

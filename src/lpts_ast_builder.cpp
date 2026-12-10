@@ -2101,7 +2101,7 @@ private:
 						if (!child_exprs.empty()) {
 							agg_str << ", ";
 						}
-						agg_str << "'" << EscapeSingleQuotes(separator) << "'";
+						agg_str << DialectQuoteString(separator, dialect);
 					}
 				} else if (IsQuantileAggregate(agg_name) && child_exprs.size() == 1 && ba.BindInfo()) {
 					agg_str << ", " << QuantileArgument(ba);
@@ -2698,7 +2698,13 @@ private:
 					if (col_idx > 0) {
 						values_str << ", ";
 					}
-					values_str << rows.GetValue(column_ids[col_idx], row_idx).ToSQLString();
+					const auto value = rows.GetValue(column_ids[col_idx], row_idx);
+					// ToSQLString doubles quotes; a backslash-escaping dialect needs its own string quoting.
+					const bool dialect_string = !IsDuckDBDialect(dialect) && !value.IsNull() &&
+					                            value.type().id() == LogicalTypeId::VARCHAR &&
+					                            StringValue::Get(value) != string(1, '\0');
+					values_str << (dialect_string ? DialectQuoteString(StringValue::Get(value), dialect)
+					                              : value.ToSQLString());
 				}
 				values_str << ")";
 			}

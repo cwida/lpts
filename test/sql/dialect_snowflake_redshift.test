@@ -113,3 +113,51 @@ true
 
 statement ok
 SET lpts_dialect = 'duckdb';
+
+# String literals. Snowflake and Redshift both read backslash escape sequences inside single-quoted literals
+# (Snowflake drops a backslash before an ordinary character, Redshift's QUOTE_LITERAL doubles backslashes), so a
+# backslash renders as \\. Both accept a doubled quote, so quotes stay doubled.
+
+statement ok
+CREATE TABLE quote_lits (id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO quote_lits VALUES (1, 'it''s a \ path'), (2, 'x\y'), (3, 'plain');
+
+statement ok
+SET lpts_check = true;
+
+# The same literals round-trip through LPTS in the DuckDB dialect.
+query IT
+SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path' ORDER BY id;
+----
+2	x\y-'\
+3	plain-'\
+
+statement ok
+SET lpts_dialect = 'snowflake';
+
+query III
+SELECT contains(sql, $$!= ('it''s a \\ path')$$),
+       contains(sql, $$concat(note, '-''\\')$$),
+       contains(sql, $$a \ path$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+statement ok
+SET lpts_dialect = 'redshift';
+
+query III
+SELECT contains(sql, $$!= ('it''s a \\ path')$$),
+       contains(sql, $$concat(note, '-''\\')$$),
+       contains(sql, $$a \ path$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = false;

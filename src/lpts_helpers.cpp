@@ -330,7 +330,7 @@ string StripGeneratedTablePrefix(const string &name) {
 	return name.substr(name.find('_') + 1);
 }
 
-string SwallowSelfAlias(const string &sql) {
+string SwallowSelfAlias(const string &sql, SqlDialect dialect) {
 	// Tokenize: single-quoted strings ('o', skipped as operands), double-quoted identifiers ('i'),
 	// bare identifiers ('i'), whitespace ('s'), everything else ('o').
 	struct Tok {
@@ -343,20 +343,9 @@ string SwallowSelfAlias(const string &sql) {
 	while (i < n) {
 		const char c = sql[i];
 		if (c == '\'' || c == '"') {
-			const char quote = c;
-			const size_t start = i++;
-			while (i < n) {
-				if (sql[i] == quote) {
-					if (i + 1 < n && sql[i + 1] == quote) {
-						i += 2;
-						continue;
-					}
-					i++;
-					break;
-				}
-				i++;
-			}
-			toks.push_back({quote == '"' ? 'i' : 'o', sql.substr(start, i - start)});
+			const size_t start = i;
+			i = DialectSkipQuotedToken(sql, i, dialect);
+			toks.push_back({c == '"' ? 'i' : 'o', sql.substr(start, i - start)});
 		} else if (IsIdentifierStart(c)) {
 			const size_t start = i++;
 			while (i < n && IsIdentifierChar(sql[i])) {
@@ -405,7 +394,8 @@ string SwallowSelfAlias(const string &sql) {
 	return out;
 }
 
-string SubstituteColumnTokens(const string &sql, const std::unordered_map<string, string> &replacements) {
+string SubstituteColumnTokens(const string &sql, const std::unordered_map<string, string> &replacements,
+                              SqlDialect dialect) {
 	if (replacements.empty()) {
 		return sql;
 	}
@@ -415,25 +405,11 @@ string SubstituteColumnTokens(const string &sql, const std::unordered_map<string
 	size_t i = 0;
 	while (i < n) {
 		const char c = sql[i];
-		// Copy quoted string / identifier literals verbatim (handles doubled-quote escapes).
+		// Copy quoted string / identifier literals verbatim (doubled-quote and dialect backslash escapes).
 		if (c == '\'' || c == '"') {
-			const char quote = c;
-			out.push_back(c);
-			i++;
-			while (i < n) {
-				out.push_back(sql[i]);
-				if (sql[i] == quote) {
-					// Doubled quote ('' or "") is an escaped quote — stay inside the literal.
-					if (i + 1 < n && sql[i + 1] == quote) {
-						out.push_back(sql[i + 1]);
-						i += 2;
-						continue;
-					}
-					i++;
-					break;
-				}
-				i++;
-			}
+			const size_t start = i;
+			i = DialectSkipQuotedToken(sql, i, dialect);
+			out.append(sql, start, i - start);
 			continue;
 		}
 		// Greedily consume a maximal identifier token and try to replace it as a whole.

@@ -56,7 +56,8 @@ string DialectQualifiedTableName(const string &catalog, const vector<string> &sc
 [[noreturn]] void ThrowLptsNotImplemented(const string &code, SqlDialect dialect, const string &feature_kind,
                                           const string &feature_name, const string &context, const string &reason);
 
-/// Escape single quotes in a string by doubling them (e.g. "it's" -> "it''s").
+/// Escape single quotes in a string by doubling them (e.g. "it's" -> "it''s"). DuckDB-only: SQL that may target
+/// another dialect quotes string literals with DialectQuoteString.
 string EscapeSingleQuotes(const string &input);
 
 /// Convert a SQL string to lowercase, preserving case inside string literals.
@@ -69,9 +70,9 @@ bool HasGeneratedTablePrefix(const string &name);
 string StripGeneratedTablePrefix(const string &name);
 
 /// Collapse a redundant "X AS X" (identical operand) to just "X" throughout `sql`, leaving the
-/// content of single-quoted string literals untouched. Operands are bare identifiers or
-/// double-quoted identifiers.
-string SwallowSelfAlias(const string &sql);
+/// content of single-quoted string literals untouched (lexed with `dialect`'s escape rules). Operands are bare
+/// identifiers or double-quoted identifiers.
+string SwallowSelfAlias(const string &sql, SqlDialect dialect);
 
 /// Replace whole identifier tokens in `sql` using `replacements`.
 /// Used by pipeline fusion to fold a column reference (e.g. "t4_sum") into its
@@ -81,11 +82,13 @@ string SwallowSelfAlias(const string &sql);
 /// Guarantees:
 ///   - Only whole identifier tokens are replaced (bounded by non-identifier
 ///     characters), never substrings — so "t0_a" never matches inside "t0_ab".
-///   - Text inside single- or double-quoted string literals is left untouched.
+///   - Text inside single- or double-quoted string literals is left untouched; literals are lexed with
+///     `dialect`'s escape rules (see DialectSkipQuotedToken).
 ///   - All replacements are applied in a single forward pass; an inserted
 ///     replacement is never re-scanned, so a value that itself contains
 ///     "tN_" tokens is not cascaded into further substitutions.
-string SubstituteColumnTokens(const string &sql, const std::unordered_map<string, string> &replacements);
+string SubstituteColumnTokens(const string &sql, const std::unordered_map<string, string> &replacements,
+                              SqlDialect dialect);
 
 /// Remove redundant whitespace from a query string.
 void RemoveRedundantWhitespaces(string &query);

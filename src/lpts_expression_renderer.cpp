@@ -226,7 +226,7 @@ static bool TryRenderConvertedDateFormat(const unique_ptr<Expression> &expressio
 	if (!TryConvertDuckDBDateFormatForDialect(format, dialect, format)) {
 		return false;
 	}
-	result = "'" + EscapeSingleQuotes(format) + "'";
+	result = DialectQuoteString(format, dialect);
 	return true;
 }
 
@@ -352,12 +352,12 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		return "array(" + StringUtil::Join(elements, ", ") + ")";
 	}
 	case LogicalTypeId::DATE:
-		return "DATE '" + EscapeSingleQuotes(value.ToString()) + "'";
+		return "DATE " + DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::TIMESTAMP:
-		return "TIMESTAMP '" + EscapeSingleQuotes(value.ToString()) + "'";
+		return "TIMESTAMP " + DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::TIMESTAMP_TZ:
 		if (dialect == SqlDialect::SPARK) {
-			return "CAST('" + EscapeSingleQuotes(value.ToString()) + "' AS TIMESTAMP_LTZ)";
+			return "CAST(" + DialectQuoteString(value.ToString(), dialect) + " AS TIMESTAMP_LTZ)";
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::HUGEINT:
@@ -372,7 +372,7 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::VARCHAR:
-		return "'" + EscapeSingleQuotes(value.GetValue<string>()) + "'";
+		return DialectQuoteString(value.GetValue<string>(), dialect);
 	case LogicalTypeId::INTERVAL: {
 		const auto interval = value.GetValue<interval_t>();
 		vector<string> parts;
@@ -632,10 +632,10 @@ bool LptsExpressionRenderer::RenderStructExtractPath(const string &base_expressi
 			}
 			field_name = StructType::GetChildName(current_type, field_position).GetIdentifierName();
 			current_type = child_types[field_position].second;
-			expression = "struct_extract(" + expression + ", '" + EscapeSingleQuotes(field_name) + "')";
+			expression = "struct_extract(" + expression + ", " + DialectQuoteString(field_name, dialect) + ")";
 		} else {
 			field_name = child.GetFieldName();
-			expression += "['" + EscapeSingleQuotes(field_name) + "']";
+			expression += "[" + DialectQuoteString(field_name, dialect) + "]";
 			current_type = LogicalType(LogicalTypeId::INVALID);
 		}
 		leaf_name = field_name;
@@ -775,7 +775,8 @@ string LptsExpressionRenderer::StringAggSeparator(const BoundAggregateExpression
 	return reinterpret_cast<const StringAggBindDataLayout *>(aggregate.BindInfo().get())->sep;
 }
 
-string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr) {
+string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr,
+                                                             SqlDialect dialect) {
 	// list_aggregate/list_aggr wrapping string_agg is how `array_to_string(list, sep)` compiles. The
 	// separator is not a child of list_aggr — it lives in the nested string_agg's bind data, reachable via
 	// ListAggregatesBindData::aggr_expr (the bound string_agg aggregate). Re-emit it as a trailing
@@ -803,7 +804,7 @@ string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunction
 	}
 	const auto &aggregate = bind_data.aggr_expr->Cast<BoundAggregateExpression>();
 	if (aggregate.Function().GetName().GetIdentifierName() == "string_agg") {
-		return ", '" + EscapeSingleQuotes(StringAggSeparator(aggregate)) + "'";
+		return ", " + DialectQuoteString(StringAggSeparator(aggregate), dialect);
 	}
 	// Same recovery for quantile-family sub-aggregates (`list_aggr(l, 'quantile', 0.5)`): the quantile
 	// argument was consumed into the nested aggregate's bind data.
@@ -1592,10 +1593,8 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 				if (i > 0) {
 					expr_str << ", ";
 				}
-				expr_str << "'"
-				         << EscapeSingleQuotes(
-				                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName())
-				         << "'";
+				expr_str << DialectQuoteString(
+				    StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName(), dialect);
 			}
 			expr_str << "], " << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")";
 			break;
@@ -1691,10 +1690,9 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 					if (i > 0) {
 						expr_str << ", ";
 					}
-					expr_str << "'"
-					         << EscapeSingleQuotes(
-					                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName())
-					         << "', " << ExpressionToAliasedString(func_expr.GetChildren()[i]);
+					expr_str << DialectQuoteString(
+					                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName(), dialect)
+					         << ", " << ExpressionToAliasedString(func_expr.GetChildren()[i]);
 				}
 				expr_str << ")";
 				break;
@@ -1915,7 +1913,7 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			}
 			// array_to_string compiles to list_aggr(list, 'string_agg'); re-emit the string_agg separator
 			// (recovered from the nested aggregate's bind data) as a trailing argument, else it's lost.
-			expr_str << ListAggrStringAggSeparatorArg(func_expr);
+			expr_str << ListAggrStringAggSeparatorArg(func_expr, dialect);
 			expr_str << ")";
 		}
 		break;

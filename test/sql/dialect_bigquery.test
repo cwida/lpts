@@ -81,3 +81,46 @@ true
 
 statement ok
 SET lpts_dialect = 'duckdb';
+
+# String literals. BigQuery treats backslash as the escape character and rejects `''` inside a literal, so an
+# embedded quote renders as \' and a backslash as \\. A quoted BigQuery literal cannot hold a raw newline,
+# so newline and carriage return render as \n and \r.
+
+statement ok
+CREATE TABLE quote_lits (id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO quote_lits VALUES (1, 'it''s a \ path'), (2, 'x\y'), (3, 'plain');
+
+statement ok
+SET lpts_check = true;
+
+# The same literals round-trip through LPTS in the DuckDB dialect.
+query IT
+SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path' ORDER BY id;
+----
+2	x\y-'\
+3	plain-'\
+
+statement ok
+SET lpts_dialect = 'bigquery';
+
+query III
+SELECT contains(sql, $$!= ('it\'s a \\ path')$$),
+       contains(sql, $$concat(note, '-\'\\')$$),
+       contains(sql, $$a \ path$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+query II
+SELECT contains(sql, $$= ('line\none\rtwo')$$), contains(sql, chr(10) || 'one')
+FROM lpts_query('SELECT id FROM quote_lits WHERE note = ''line' || chr(10) || 'one' || chr(13) || 'two''');
+----
+true	false
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = false;

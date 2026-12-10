@@ -53,7 +53,7 @@ public:
 	static string FunctionNameForDialect(const BoundSimpleFunction &function, const string &name, SqlDialect dialect);
 	// For a list_aggregate/list_aggr wrapping string_agg (how array_to_string compiles), returns the
 	// trailing `, '<sep>'` argument recovered from the nested string_agg's bind data; empty otherwise.
-	static string ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr);
+	static string ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr, SqlDialect dialect);
 	static string GroupingSetsToClause(const vector<string> &group_names, const vector<GroupingSet> &grouping_sets);
 
 private:
