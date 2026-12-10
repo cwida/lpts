@@ -265,6 +265,42 @@ static bool TryGetExtractedStructField(const BoundFunctionExpression &func_expr,
 	return false;
 }
 
+// The renderer recurses once per expression level, so these renderings live outside its frame: inlined, their
+// temporaries would grow every level's frame and overflow the stack on deeply nested expressions.
+#if defined(_MSC_VER)
+#define LPTS_NOINLINE __declspec(noinline)
+#else
+#define LPTS_NOINLINE __attribute__((noinline))
+#endif
+
+// Spark, Hive and Trino have no struct_extract(); a named field is read with `(value).field`.
+static LPTS_NOINLINE bool TryRenderStructFieldAccess(const LptsExpressionRenderer &renderer,
+                                                     const BoundFunctionExpression &func_expr, SqlDialect dialect,
+                                                     std::ostringstream &out) {
+	string field;
+	if (!UsesArrowLambdaSyntax(dialect) || !TryGetExtractedStructField(func_expr, field)) {
+		return false;
+	}
+	out << "(" << renderer.ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")."
+	    << DialectQuoteIdent(field, dialect);
+	return true;
+}
+
+// Spark, Hive and Trino arrays have no fixed size, so DuckDB's implicit ARRAY -> LIST cast (e.g. feeding an ARRAY
+// to list_transform) is the identity there.
+static LPTS_NOINLINE bool TryRenderArrayToListCast(const LptsExpressionRenderer &renderer,
+                                                   const BoundFunctionExpression &cast_expr, SqlDialect dialect,
+                                                   std::ostringstream &out) {
+	const auto &child = BoundCastExpression::Child(cast_expr);
+	if (!UsesArrowLambdaSyntax(dialect) || child.GetReturnType().id() != LogicalTypeId::ARRAY ||
+	    cast_expr.GetReturnType().id() != LogicalTypeId::LIST ||
+	    ArrayType::GetChildType(child.GetReturnType()) != ListType::GetChildType(cast_expr.GetReturnType())) {
+		return false;
+	}
+	out << renderer.ExpressionToAliasedString(child);
+	return true;
+}
+
 static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) {
 	// Types with no SQL syntax cannot be a cast target in ANY dialect: an unnamed struct
 	// (`STRUCT(INTEGER, INTEGER)`, from row(...) values — only reachable here when the cast is NOT a
@@ -1540,13 +1576,7 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 				expr_str << ExpressionToAliasedString(BoundCastExpression::Child(cast_expr));
 				break;
 			}
-			// Spark, Hive and Trino arrays have no fixed size, so DuckDB's implicit ARRAY -> LIST cast
-			// (e.g. feeding an ARRAY to list_transform) is the identity there.
-			if (UsesArrowLambdaSyntax(dialect) && cast_child.GetReturnType().id() == LogicalTypeId::ARRAY &&
-			    cast_expr.GetReturnType().id() == LogicalTypeId::LIST &&
-			    ArrayType::GetChildType(cast_child.GetReturnType()) ==
-			        ListType::GetChildType(cast_expr.GetReturnType())) {
-				expr_str << ExpressionToAliasedString(cast_child);
+			if (TryRenderArrayToListCast(*this, cast_expr, dialect, expr_str)) {
 				break;
 			}
 			expr_str << (BoundCastExpression::IsTryCast(cast_expr) ? "TRY_CAST(" : "CAST(");
@@ -1648,11 +1678,7 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			break;
 		}
 		ValidateFunctionForDialect(func_expr, dialect);
-		// Spark, Hive and Trino have no struct_extract(); a named field is read with `(value).field`.
-		string struct_field;
-		if (UsesArrowLambdaSyntax(dialect) && TryGetExtractedStructField(func_expr, struct_field)) {
-			expr_str << "(" << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")."
-			         << DialectQuoteIdent(struct_field, dialect);
+		if (TryRenderStructFieldAccess(*this, func_expr, dialect, expr_str)) {
 			break;
 		}
 		if (dialect == SqlDialect::FELDERA && func_expr.GetChildren().size() == 1 &&
