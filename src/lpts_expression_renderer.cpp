@@ -226,12 +226,25 @@ static bool TryRenderConvertedDateFormat(const unique_ptr<Expression> &expressio
 	if (!TryConvertDuckDBDateFormatForDialect(format, dialect, format)) {
 		return false;
 	}
-	result = "'" + EscapeSingleQuotes(format) + "'";
+	result = DialectQuoteString(format, dialect);
 	return true;
 }
 
 static bool UsesArrowLambdaSyntax(SqlDialect dialect) {
 	return dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::TRINO_PRESTO;
+}
+
+static void CheckArrayTypeForDialect(const LogicalType &type, SqlDialect dialect) {
+	const auto element = NestedSequenceChildType(type).id();
+	if (element != LogicalTypeId::LIST && element != LogicalTypeId::ARRAY) {
+		return;
+	}
+	if (dialect == SqlDialect::BIGQUERY || dialect == SqlDialect::POSTGRES) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "ARRAY",
+		                        dialect == SqlDialect::BIGQUERY
+		                            ? "BigQuery does not support arrays of arrays"
+		                            : "PostgreSQL multidimensional arrays flatten nested list elements");
+	}
 }
 
 static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) {
@@ -250,6 +263,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		return type.ToString();
 	}
 	switch (type.id()) {
+	case LogicalTypeId::ARRAY:
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+		                        "target array cast does not enforce the fixed length");
+		return type.ToString();
 	case LogicalTypeId::BOOLEAN:
 		return "BOOLEAN";
 	case LogicalTypeId::TINYINT:
@@ -269,13 +286,22 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::BIGINT:
 		return "BIGINT";
 	case LogicalTypeId::FLOAT:
-		return "FLOAT";
+		if (dialect == SqlDialect::BIGQUERY) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+			                        "BigQuery has no single-precision floating-point cast");
+		}
+		return dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES ? "REAL" : "FLOAT";
 	case LogicalTypeId::DOUBLE:
-		return "DOUBLE";
+		if (dialect == SqlDialect::POSTGRES) {
+			return "DOUBLE PRECISION";
+		}
+		return dialect == SqlDialect::BIGQUERY ? "FLOAT64" : "DOUBLE";
 	case LogicalTypeId::DECIMAL:
 		return type.ToString();
 	case LogicalTypeId::VARCHAR:
-		return dialect == SqlDialect::SPARK ? "STRING" : "VARCHAR";
+		return dialect == SqlDialect::SPARK || dialect == SqlDialect::BIGQUERY || dialect == SqlDialect::HIVE
+		           ? "STRING"
+		           : "VARCHAR";
 	case LogicalTypeId::DATE:
 		return "DATE";
 	case LogicalTypeId::TIME:
@@ -295,6 +321,42 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		                        "no verified target dialect cast type mapping");
 		return type.ToString();
 	}
+}
+
+// An array literal's type annotation does not translate an ordinary DuckDB cast.
+static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
+	if (dialect == SqlDialect::BIGQUERY && type.id() == LogicalTypeId::FLOAT) {
+		return "FLOAT64";
+	}
+	if (dialect == SqlDialect::BIGQUERY && type.id() == LogicalTypeId::DECIMAL) {
+		const auto scale = DecimalType::GetScale(type);
+		const auto integer_digits = DecimalType::GetWidth(type) - scale;
+		return scale <= 9 && integer_digits <= 29 ? "NUMERIC" : "BIGNUMERIC";
+	}
+	if (type.id() != LogicalTypeId::LIST) {
+		return RenderCastTargetType(type, dialect);
+	}
+	if (dialect == SqlDialect::HIVE) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", type.ToString(), "ARRAY",
+		                        "Hive cannot cast an expression to annotate an array literal");
+	}
+	CheckArrayTypeForDialect(type, dialect);
+	auto child = RenderLiteralType(NestedSequenceChildType(type), dialect);
+	switch (dialect) {
+	case SqlDialect::BIGQUERY:
+	case SqlDialect::SPARK:
+		return "ARRAY<" + child + ">";
+	case SqlDialect::POSTGRES:
+		return child + "[]";
+	case SqlDialect::FELDERA:
+		return child + " ARRAY";
+	case SqlDialect::TRINO_PRESTO:
+		return "ARRAY(" + child + ")";
+	default:
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+		                        "no verified target dialect array type mapping");
+	}
+	return type.ToString();
 }
 
 static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
@@ -318,7 +380,7 @@ static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_ty
 	}
 }
 
-static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
+string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDialect dialect) {
 	if (TypeContainsAggregateState(value.type())) {
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", value.type().ToString(), "BOUND_CONSTANT",
 		                        "an aggregate-state constant does not retain the SQL aggregate needed to rebuild it");
@@ -326,7 +388,7 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 	if (value.IsNull()) {
 		// An untyped NULL literal (SQLNULL) has no target-dialect cast type; emit a
 		// bare NULL, which is valid in every non-DuckDB dialect. Casting it to its own
-		// "NULL" type would hit the RenderCastTargetType whitelist and fail (e.g. the
+		// "NULL" type would hit the type whitelist and fail (e.g. the
 		// to_date/to_timestamp shim's CASE ... THEN NULL branches). Typed NULLs keep
 		// their explicit CAST so downstream type inference is preserved.
 		if (value.type().id() == LogicalTypeId::SQLNULL) {
@@ -335,29 +397,54 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		if (dialect == SqlDialect::SPARK && value.type().id() == LogicalTypeId::HUGEINT) {
 			return "CAST(NULL AS DECIMAL(38,0))";
 		}
-		return "CAST(NULL AS " + RenderCastTargetType(value.type(), dialect) + ")";
+		if (dialect == SqlDialect::BIGQUERY &&
+		    (value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY)) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "BigQuery returns NULL arrays as empty arrays");
+		}
+		return "CAST(NULL AS " + RenderLiteralType(value.type(), dialect) + ")";
 	}
 	switch (value.type().id()) {
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
-		if (dialect != SqlDialect::SPARK) {
-			return value.ToSQLString();
+		if (dialect == SqlDialect::MYSQL_MARIADB) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "target dialect has no typed array literal");
 		}
+		CheckArrayTypeForDialect(value.type(), dialect);
 		const auto &children = NestedSequenceChildren(value);
 		vector<string> elements;
 		elements.reserve(children.size());
 		for (const auto &child : children) {
+			if (dialect == SqlDialect::BIGQUERY && child.IsNull()) {
+				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+				                        "BOUND_CONSTANT", "BigQuery cannot return arrays with NULL elements");
+			}
 			elements.push_back(RenderValueForDialect(child, dialect));
 		}
-		return "array(" + StringUtil::Join(elements, ", ") + ")";
+		const auto joined = StringUtil::Join(elements, ", ");
+		const bool call =
+		    dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::REDSHIFT;
+		const bool array_keyword =
+		    dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::FELDERA;
+		auto literal = call ? "array(" + joined + ")" : (array_keyword ? "ARRAY[" : "[") + joined + "]";
+		if (children.empty()) {
+			if (dialect == SqlDialect::BIGQUERY) {
+				return RenderLiteralType(value.type(), dialect) + literal;
+			}
+			if (array_keyword || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE) {
+				return "CAST(" + literal + " AS " + RenderLiteralType(value.type(), dialect) + ")";
+			}
+		}
+		return literal;
 	}
 	case LogicalTypeId::DATE:
-		return "DATE '" + EscapeSingleQuotes(value.ToString()) + "'";
+		return "DATE " + DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::TIMESTAMP:
-		return "TIMESTAMP '" + EscapeSingleQuotes(value.ToString()) + "'";
+		return "TIMESTAMP " + DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::TIMESTAMP_TZ:
 		if (dialect == SqlDialect::SPARK) {
-			return "CAST('" + EscapeSingleQuotes(value.ToString()) + "' AS TIMESTAMP_LTZ)";
+			return "CAST(" + DialectQuoteString(value.ToString(), dialect) + " AS TIMESTAMP_LTZ)";
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::HUGEINT:
@@ -372,7 +459,8 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::VARCHAR:
-		return "'" + EscapeSingleQuotes(value.GetValue<string>()) + "'";
+	case LogicalTypeId::ENUM:
+		return DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::INTERVAL: {
 		const auto interval = value.GetValue<interval_t>();
 		vector<string> parts;
@@ -402,8 +490,27 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		}
 		return parts.size() == 1 ? parts[0] : "(" + StringUtil::Join(parts, " + ") + ")";
 	}
-	default:
-		return value.ToSQLString();
+	case LogicalTypeId::STRUCT:
+		if (dialect == SqlDialect::SNOWFLAKE) {
+			const auto &fields = StructType::GetChildTypes(value.type());
+			const auto &children = StructValue::GetChildren(value);
+			vector<string> entries;
+			entries.reserve(children.size());
+			for (idx_t i = 0; i < children.size(); i++) {
+				entries.push_back(DialectQuoteString(fields[i].first.GetIdentifierName(), dialect) + ": " +
+				                  RenderValueForDialect(children[i], dialect));
+			}
+			return "{" + StringUtil::Join(entries, ", ") + "}";
+		}
+		[[fallthrough]];
+	default: {
+		auto sql = value.ToSQLString();
+		if (sql.find('\0') != string::npos) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "cannot emit a raw NUL in SQL");
+		}
+		return sql;
+	}
 	}
 }
 
@@ -427,7 +534,7 @@ static string RenderConstantForDialect(const BoundConstantExpression &constant, 
 	if (IsDuckDBDialect(dialect)) {
 		return RenderDuckDBConstant(constant.GetValue());
 	}
-	return RenderValueForDialect(constant.GetValue(), dialect);
+	return LptsExpressionRenderer::RenderValueForDialect(constant.GetValue(), dialect);
 }
 
 static string RenderComparisonForDialect(const string &lhs, const string &rhs, ExpressionType comparison,
@@ -632,10 +739,10 @@ bool LptsExpressionRenderer::RenderStructExtractPath(const string &base_expressi
 			}
 			field_name = StructType::GetChildName(current_type, field_position).GetIdentifierName();
 			current_type = child_types[field_position].second;
-			expression = "struct_extract(" + expression + ", '" + EscapeSingleQuotes(field_name) + "')";
+			expression = "struct_extract(" + expression + ", " + DialectQuoteString(field_name, dialect) + ")";
 		} else {
 			field_name = child.GetFieldName();
-			expression += "['" + EscapeSingleQuotes(field_name) + "']";
+			expression += "[" + DialectQuoteString(field_name, dialect) + "]";
 			current_type = LogicalType(LogicalTypeId::INVALID);
 		}
 		leaf_name = field_name;
@@ -775,7 +882,8 @@ string LptsExpressionRenderer::StringAggSeparator(const BoundAggregateExpression
 	return reinterpret_cast<const StringAggBindDataLayout *>(aggregate.BindInfo().get())->sep;
 }
 
-string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr) {
+string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr,
+                                                             SqlDialect dialect) {
 	// list_aggregate/list_aggr wrapping string_agg is how `array_to_string(list, sep)` compiles. The
 	// separator is not a child of list_aggr — it lives in the nested string_agg's bind data, reachable via
 	// ListAggregatesBindData::aggr_expr (the bound string_agg aggregate). Re-emit it as a trailing
@@ -803,7 +911,7 @@ string LptsExpressionRenderer::ListAggrStringAggSeparatorArg(const BoundFunction
 	}
 	const auto &aggregate = bind_data.aggr_expr->Cast<BoundAggregateExpression>();
 	if (aggregate.Function().GetName().GetIdentifierName() == "string_agg") {
-		return ", '" + EscapeSingleQuotes(StringAggSeparator(aggregate)) + "'";
+		return ", " + DialectQuoteString(StringAggSeparator(aggregate), dialect);
 	}
 	// Same recovery for quantile-family sub-aggregates (`list_aggr(l, 'quantile', 0.5)`): the quantile
 	// argument was consumed into the nested aggregate's bind data.
@@ -1597,10 +1705,8 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 				if (i > 0) {
 					expr_str << ", ";
 				}
-				expr_str << "'"
-				         << EscapeSingleQuotes(
-				                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName())
-				         << "'";
+				expr_str << DialectQuoteString(
+				    StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName(), dialect);
 			}
 			expr_str << "], " << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")";
 			break;
@@ -1696,10 +1802,9 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 					if (i > 0) {
 						expr_str << ", ";
 					}
-					expr_str << "'"
-					         << EscapeSingleQuotes(
-					                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName())
-					         << "', " << ExpressionToAliasedString(func_expr.GetChildren()[i]);
+					expr_str << DialectQuoteString(
+					                StructType::GetChildName(func_expr.GetReturnType(), i).GetIdentifierName(), dialect)
+					         << ", " << ExpressionToAliasedString(func_expr.GetChildren()[i]);
 				}
 				expr_str << ")";
 				break;
@@ -1920,7 +2025,7 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			}
 			// array_to_string compiles to list_aggr(list, 'string_agg'); re-emit the string_agg separator
 			// (recovered from the nested aggregate's bind data) as a trailing argument, else it's lost.
-			expr_str << ListAggrStringAggSeparatorArg(func_expr);
+			expr_str << ListAggrStringAggSeparatorArg(func_expr, dialect);
 			expr_str << ")";
 		}
 		break;

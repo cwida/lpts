@@ -269,3 +269,80 @@ query I
 SELECT sql LIKE '%strftime(%' AS duckdb_strftime FROM lpts_query('SELECT strftime(ts, ''%Y'') AS yr FROM events');
 ----
 true
+
+# String literals. PostgreSQL (standard_conforming_strings, the default) doubles quotes and keeps a backslash
+# as an ordinary character, so its output matches DuckDB's.
+
+statement ok
+CREATE TABLE quote_lits (id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO quote_lits VALUES (1, 'it''s a \ path'), (2, 'x\y'), (3, 'plain');
+
+statement ok
+SET lpts_check = true;
+
+# The same literals round-trip through LPTS in the DuckDB dialect.
+query IT
+SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path' ORDER BY id;
+----
+2	x\y-'\
+3	plain-'\
+
+statement ok
+SET lpts_dialect = 'postgres';
+
+query III
+SELECT contains(sql, $$!= ('it''s a \ path')$$),
+       contains(sql, $$concat(note, '-''\')$$),
+       contains(sql, $$\\$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+# PostgreSQL text cannot carry a NUL.
+statement error
+SELECT sql FROM lpts_query($$SELECT 'a' || chr(0) || 'b' AS v$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
+statement error
+SELECT sql FROM lpts_query($$SELECT ['a' || chr(0) || 'b'] AS xs$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
+statement error
+SELECT sql FROM lpts_query($$SELECT {'v': 'a' || chr(0) || 'b'} AS s$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
+query I
+SELECT contains(sql, $$CAST(ARRAY[] AS VARCHAR[])$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
+----
+true
+
+# A long IN list is materialized into a chunk and must use the same literal validation.
+statement ok
+CREATE TABLE nul_chunk(v STRUCT(a VARCHAR));
+
+statement error
+SELECT sql FROM lpts_query($$SELECT v FROM nul_chunk
+WHERE v IN ({'a': 'a' || chr(0) || 'b'}, {'a':'c'}, {'a':'d'}, {'a':'e'}, {'a':'f'}, {'a':'g'})$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
+statement error
+SELECT sql FROM lpts_query('SELECT unnest([[1,2],[3,4]])');
+----
+PostgreSQL multidimensional arrays flatten nested list elements
+
+query I
+SELECT contains(sql, 'CAST(NULL AS DOUBLE PRECISION[])') FROM lpts_query('SELECT NULL::DOUBLE[]');
+----
+true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = false;
