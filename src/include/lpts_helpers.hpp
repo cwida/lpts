@@ -34,8 +34,6 @@ bool TypeContainsAggregateState(const LogicalType &type);
 /// executions within one statement rather than the checker's fused UNION plan.
 bool PlanHasRecursiveCte(const LogicalOperator &op);
 bool AstHasRecursiveCte(const AstNode &node);
-//! The enclosing WITH contains __lpts_orig, __lpts_rew and __lpts_chk.
-constexpr idx_t RECURSIVE_CHECK_CTE_COUNT = 3;
 string BuildRecursiveCheckQuery(string original_sql, string rewritten_sql, const string &verdict_function);
 
 /// Quote an identifier for SQL output when needed.

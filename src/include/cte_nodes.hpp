@@ -555,21 +555,17 @@ class RecursiveCteNode : public CteNode {
 	vector<string> anchor_cols; ///< LPTS column names to SELECT from the anchor CTE.
 	string recursive_step_sql;  ///< Inline SQL for the recursive step.
 	vector<string> recursive_reads;
-	idx_t step_with_depth;
 	bool union_all;
 
 public:
 	~RecursiveCteNode() override = default;
 	RecursiveCteNode(const size_t index, vector<string> stripped_cols, string _anchor_cte_name,
 	                 vector<string> _anchor_cols, string _recursive_step_sql, vector<string> _recursive_reads,
-	                 idx_t _step_with_depth, bool _union_all)
+	                 bool _union_all)
 	    : CteNode(index, "t" + std::to_string(index) + "_recursive_cte", std::move(stripped_cols)),
 	      anchor_cte_name(std::move(_anchor_cte_name)), anchor_cols(std::move(_anchor_cols)),
 	      recursive_step_sql(std::move(_recursive_step_sql)), recursive_reads(std::move(_recursive_reads)),
-	      step_with_depth(_step_with_depth), union_all(_union_all) {
-	}
-	idx_t StepWithDepth() const {
-		return step_with_depth;
+	      union_all(_union_all) {
 	}
 	string ToQuery(SqlDialect dialect) override;
 	vector<string> CteReads(SqlDialect dialect) const override;
@@ -618,6 +614,8 @@ enum class CteLayout : uint8_t { FLAT, SCOPED };
 
 /// Verify the nesting of the complete DuckDB statement before replanning it.
 void CheckLptsSqlNesting(const string &sql);
+/// Verify WITH scopes and CTE dependency chains in parsed recursive SQL before binding it.
+void CheckLptsParsedCteDepth(QueryNode &query);
 
 /// The complete CTE list: an ordered list of CTE nodes + one final (root) node.
 /// Calling ToQuery() serializes the whole thing into a single SQL string.
@@ -642,8 +640,7 @@ public:
 	/// If `output_names` is provided, use them for the final SELECT column aliases
 	/// (overriding the default CTE-derived names).
 	/// SCOPED places DuckDB blocks inside UNION ALL and decorrelated subquery scopes.
-	string ToQuery(bool use_newlines, const vector<string> &output_names = {}, CteLayout layout = CteLayout::FLAT,
-	               idx_t enclosing_ctes = 0);
+	string ToQuery(bool use_newlines, const vector<string> &output_names = {}, CteLayout layout = CteLayout::FLAT);
 };
 
 } // namespace duckdb

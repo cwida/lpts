@@ -9,7 +9,14 @@
 #include "lpts_helpers.hpp"
 #include "lpts_debug.hpp"
 #include "lpts_sql_scanner.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/tableref/list.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
@@ -19,6 +26,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/function/lambda_functions.hpp"
+
+#include <variant>
 
 namespace duckdb {
 
@@ -585,6 +594,8 @@ const UnionNode *GetUnionAll(const PreparedCte &entry) {
 }
 
 constexpr idx_t MAX_INLINE_CTE_DEPTH = 16;
+constexpr idx_t MAX_WITH_PATH_CTES = 640;
+constexpr idx_t MAX_CTE_CHAIN = 160;
 
 bool OpensQueryScope(const PreparedCte &entry) {
 	auto *join = dynamic_cast<const JoinNode *>(entry.node);
@@ -723,16 +734,13 @@ public:
 		scopes[0].definitions.pop_back();
 	}
 
-	void CheckDepth(const vector<PreparedCte> &prepared, idx_t enclosing_ctes, idx_t recursive_step_ctes) const {
+	void CheckDepth(const vector<PreparedCte> &prepared, idx_t enclosing_ctes) const {
 		// DuckDB binds a WITH scope as nested plan nodes, including independent siblings.
 		// It also binds referenced definitions lazily, so narrow scopes can still form a long chain.
 		// Calibrated against a 1 MiB stack with independent definitions and linear CTE dependencies.
-		constexpr idx_t MAX_WITH_PATH_CTES = 640;
-		constexpr idx_t MAX_CTE_CHAIN = 160;
-		const auto extra_with_ctes = enclosing_ctes + recursive_step_ctes;
-		if (prepared.size() + extra_with_ctes > MAX_WITH_PATH_CTES) {
+		if (prepared.size() + enclosing_ctes > MAX_WITH_PATH_CTES) {
 			for (idx_t scope = 0; scope < scopes.size(); scope++) {
-				idx_t path_ctes = scopes[scope].definitions.size() + extra_with_ctes;
+				idx_t path_ctes = scopes[scope].definitions.size() + enclosing_ctes;
 				for (idx_t parent = scope; parent != 0;) {
 					parent = scopes[parent].parent;
 					path_ctes += scopes[parent].definitions.size();
@@ -856,7 +864,205 @@ public:
 	}
 };
 
+// Recursive steps contain copied SQL fragments and their own WITH clauses. Walk the parsed
+// statement to see the scopes and relation reads that DuckDB will actually bind.
+class ParsedCteDepth {
+	struct Scope {
+		idx_t parent = 0;
+		idx_t parent_visible = 0;
+		identifier_map_t<idx_t> definitions;
+	};
+	struct Context {
+		idx_t scope = 0;
+		idx_t visible = 0;
+		idx_t with_depth = 0;
+		optional_idx owner;
+	};
+	struct Definition {
+		optional_idx enclosing;
+		bool recursive;
+		vector<idx_t> reads;
+	};
+	struct Task {
+		std::variant<QueryNode *, TableRef *, ParsedExpression *> node;
+		Context context;
+	};
+
+	vector<Scope> scopes = vector<Scope>(1);
+	vector<Definition> definitions;
+	vector<Task> pending;
+
+	template <class NODE>
+	void Add(NODE *node, Context context) {
+		if (node) {
+			pending.push_back({node, context});
+		}
+	}
+
+	bool IsRecursiveRead(idx_t producer, idx_t consumer) const {
+		if (definitions[producer].recursive) {
+			for (auto enclosing = optional_idx(consumer); enclosing.IsValid();) {
+				if (enclosing.GetIndex() == producer) {
+					return true;
+				}
+				enclosing = definitions[enclosing.GetIndex()].enclosing;
+			}
+		}
+		return false;
+	}
+
+	void AddRead(const QualifiedName &name, Context context) {
+		if (!context.owner.IsValid() || name.Path().size() != 1) {
+			return;
+		}
+		const auto owner = context.owner.GetIndex();
+		while (context.scope != 0) {
+			const auto &scope = scopes[context.scope];
+			auto read = scope.definitions.find(name.Name());
+			if (read != scope.definitions.end() && read->second < context.visible) {
+				if (!IsRecursiveRead(read->second, owner)) {
+					definitions[owner].reads.push_back(read->second);
+				}
+				return;
+			}
+			context.scope = scope.parent;
+			context.visible = scope.parent_visible;
+		}
+	}
+
+	void Visit(QueryNode &node, Context context) {
+		auto &with = node.cte_map.map;
+		if (!with.empty()) {
+			context.with_depth += with.size();
+			if (context.with_depth > MAX_WITH_PATH_CTES) {
+				ThrowSqlDepth("WITH scope", context.with_depth, MAX_WITH_PATH_CTES);
+			}
+			scopes.push_back({context.scope, context.visible, {}});
+			context.scope = scopes.size() - 1;
+			for (auto &definition : with) {
+				const auto owner = definitions.size();
+				auto *query = definition.second->query_node.get();
+				const bool recursive = query->type == QueryNodeType::RECURSIVE_CTE_NODE;
+				scopes.back().definitions.emplace(definition.first, owner);
+				definitions.push_back({context.owner, recursive, {}});
+				// A definition can read preceding siblings and its own recursive working table.
+				Add(query, {context.scope, owner + recursive, context.with_depth, optional_idx(owner)});
+			}
+			context.visible = definitions.size();
+		}
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			auto &select = node.Cast<SelectNode>();
+			Add(select.from_table.get(), context);
+			Add(select.where_clause.get(), context);
+			Add(select.having.get(), context);
+			Add(select.qualify.get(), context);
+			for (auto &expression : select.select_list) {
+				Add(expression.get(), context);
+			}
+			for (auto &expression : select.groups.group_expressions) {
+				Add(expression.get(), context);
+			}
+		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Add(child.get(), context);
+			}
+		} else if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			auto &recursive = node.Cast<RecursiveCTENode>();
+			Add(recursive.left.get(), context);
+			Add(recursive.right.get(), context);
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+		    node, [&](unique_ptr<ParsedExpression> &expression) { Add(expression.get(), context); });
+	}
+
+	void Visit(TableRef &ref, Context context) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE:
+			AddRead(ref.Cast<BaseTableRef>().GetQualifiedName(), context);
+			break;
+		case TableReferenceType::SUBQUERY:
+			Add(ref.Cast<SubqueryRef>().subquery->node.get(), context);
+			break;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			Add(join.left.get(), context);
+			Add(join.right.get(), context);
+			Add(join.condition.get(), context);
+			break;
+		}
+		case TableReferenceType::PIVOT: {
+			auto &pivot = ref.Cast<PivotRef>();
+			Add(pivot.source.get(), context);
+			for (auto &aggregate : pivot.aggregates) {
+				Add(aggregate.get(), context);
+			}
+			break;
+		}
+		case TableReferenceType::SHOW_REF:
+			Add(ref.Cast<ShowRef>().query.get(), context);
+			break;
+		default:
+			ParsedExpressionIterator::EnumerateTableRefChildren(
+			    ref, [&](unique_ptr<ParsedExpression> &expression) { Add(expression.get(), context); });
+			break;
+		}
+	}
+
+	void Visit(ParsedExpression &expression, Context context) {
+		if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			Add(expression.Cast<SubqueryExpression>().Subquery()->node.get(), context);
+		}
+		for (auto &child : expression.ChildrenMutable()) {
+			Add(child.get(), context);
+		}
+	}
+
+	void CheckDependencies() const {
+		vector<vector<idx_t>> consumers(definitions.size());
+		vector<idx_t> remaining_reads;
+		vector<idx_t> ready;
+		for (idx_t owner = 0; owner < definitions.size(); owner++) {
+			const auto &reads = definitions[owner].reads;
+			remaining_reads.push_back(reads.size());
+			if (reads.empty()) {
+				ready.push_back(owner);
+			}
+			for (auto producer : reads) {
+				consumers[producer].push_back(owner);
+			}
+		}
+		vector<idx_t> depths(definitions.size(), 1);
+		for (idx_t next = 0; next < ready.size(); next++) {
+			const auto producer = ready[next];
+			for (auto consumer : consumers[producer]) {
+				depths[consumer] = MaxValue(depths[consumer], depths[producer] + 1);
+				if (depths[consumer] > MAX_CTE_CHAIN) {
+					ThrowSqlDepth("CTE dependency", depths[consumer], MAX_CTE_CHAIN);
+				}
+				if (--remaining_reads[consumer] == 0) {
+					ready.push_back(consumer);
+				}
+			}
+		}
+	}
+
+public:
+	void Check(QueryNode &root) {
+		Add(&root, {});
+		while (!pending.empty()) {
+			auto task = pending.back();
+			pending.pop_back();
+			std::visit([&](auto *node) { Visit(*node, task.context); }, task.node);
+		}
+		CheckDependencies();
+	}
+};
+
 } // namespace
+
+void CheckLptsParsedCteDepth(QueryNode &query) {
+	ParsedCteDepth().Check(query);
+}
 
 void CheckLptsSqlNesting(const string &sql) {
 	// Opaque SQL fragments (e.g. recursive steps and scalar expressions) can contain
@@ -1598,8 +1804,7 @@ string RecursiveCteNode::ToQuery(SqlDialect dialect) {
 
 /// Serialize the entire CTE list into a SQL string.
 /// Output format: WITH cte_0(...) AS (...), cte_1(...) AS (...), ... SELECT ...;
-string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout,
-                        idx_t enclosing_ctes) {
+string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout) {
 	// Override final column aliases if output_names are provided
 	if (!output_names.empty()) {
 		auto *fr = dynamic_cast<FinalReadNode *>(final_node.get());
@@ -1790,16 +1995,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	const bool check_depth = layout == CteLayout::SCOPED && dialect == SqlDialect::DUCKDB;
 	const bool wrap_recursive_result = has_recursive_cte && dialect == SqlDialect::DUCKDB && fr;
 	if (check_depth) {
-		idx_t recursive_step_ctes = 0;
-		if (has_recursive_cte) {
-			// Recursive lists stay flat. All step-local WITH scopes sit under the top-level list.
-			for (const auto &entry : prepared) {
-				if (auto *recursive = dynamic_cast<const RecursiveCteNode *>(entry.node)) {
-					recursive_step_ctes = MaxValue(recursive_step_ctes, recursive->StepWithDepth());
-				}
-			}
-		}
-		scopes.CheckDepth(prepared, enclosing_ctes + wrap_recursive_result, recursive_step_ctes);
+		scopes.CheckDepth(prepared, wrap_recursive_result);
 	}
 	const size_t emit_count = inline_last ? prepared.size() - 1 : prepared.size();
 
@@ -1873,6 +2069,11 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	}
 	if (check_depth) {
 		CheckLptsSqlNesting(sql);
+		if (wrap_recursive_result) {
+			auto parser = Parser::GetBuiltinParser();
+			parser.ParseQuery(sql);
+			CheckLptsParsedCteDepth(*parser.statements[0]->Cast<SelectStatement>().node);
+		}
 	}
 	return sql;
 }

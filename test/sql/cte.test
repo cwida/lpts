@@ -189,6 +189,38 @@ SELECT sql FROM lpts_query(getvariable('deep_cte_chain'));
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency
 
+# A recursive step can extend an otherwise supported chain of outer CTEs.
+statement ok
+SET VARIABLE recursive_chain = (
+    SELECT 'WITH RECURSIVE c0 AS MATERIALIZED (SELECT id AS x FROM t), ' ||
+           string_agg('c' || i || ' AS MATERIALIZED (SELECT x + 1 AS x FROM c' || (i - 1) ||
+                      ' GROUP BY x HAVING sum(x) > -1 ORDER BY x DESC LIMIT ' || (i + 10) || ')', ', ' ORDER BY i) ||
+           ', seq(n) AS (SELECT x FROM c25 UNION ALL '
+    FROM range(1, 26) AS r(i)
+);
+
+statement ok
+SET VARIABLE recursive_chain_term = 'SELECT seq.n + 1 AS n FROM seq, c25 WHERE seq.n < 2';
+
+query I
+SELECT contains(sql, 'WITH RECURSIVE')
+FROM lpts_query(getvariable('recursive_chain') || getvariable('recursive_chain_term') || ') SELECT n FROM seq');
+----
+true
+
+statement ok
+SET VARIABLE recursive_chain_locals = (
+    SELECT '(WITH s0 AS MATERIALIZED (' || getvariable('recursive_chain_term') || '), ' ||
+           string_agg('s' || i || ' AS MATERIALIZED (SELECT n+0 AS n FROM s' || (i - 1) || ')', ', ' ORDER BY i) ||
+           ' SELECT n FROM s9)) SELECT n FROM seq'
+    FROM range(1, 10) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('recursive_chain') || getvariable('recursive_chain_locals'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
+
 statement ok
 RESET lpts_merge_pipeline;
 
