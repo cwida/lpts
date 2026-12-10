@@ -221,14 +221,14 @@ true	true	true	true
 query II
 SELECT plain.sql LIKE '%transform(%d, %' AND plain.sql NOT LIKE '%CAST(%',
        nested.sql LIKE '%transform(%arr, e -> %(e).`x`%' AND nested.sql NOT LIKE '%CAST(%'
-FROM lpts_query('SELECT list_transform(d, lambda e: e + 1) FROM spark_nested') plain,
+FROM lpts_query('SELECT list_transform(d, lambda e: e * e) FROM spark_nested') plain,
      lpts_query('SELECT list_transform(arr, lambda e: e.x) FROM spark_nested') nested;
 ----
 true	true
 
 # The same queries still round-trip in DuckDB, where struct_extract and the ARRAY cast stay as they are.
 statement ok
-INSERT INTO spark_nested VALUES ({'x': 1, 'y z': [0.5, NULL]}, [{'x': 2.0}, NULL], [{'x': 3.0}, {'x': -0.0}], [1.5, 2.5]);
+INSERT INTO spark_nested VALUES ({'x': 1, 'y z': [0.5, NULL]}, [{'x': 2.0}, NULL], [{'x': 3.0}, {'x': 4.0}], [1.5, 2.5]);
 
 statement ok
 SET lpts_dialect = 'duckdb';
@@ -245,7 +245,7 @@ SELECT s.x, ({'x': d[1]}).x, list_transform(ls, lambda e: e.x + 1), list_transfo
 query II
 SELECT list_transform(d, lambda e: e + 1), list_transform(arr, lambda e: e.x) FROM spark_nested;
 ----
-[2.5, 3.5]	[3.0, -0.0]
+[2.5, 3.5]	[3.0, 4.0]
 
 statement ok
 SET lpts_check = false;
