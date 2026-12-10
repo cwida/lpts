@@ -258,8 +258,11 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		return type.ToString();
 	}
 	switch (type.id()) {
-	case LogicalTypeId::LIST:
-	case LogicalTypeId::ARRAY: {
+	case LogicalTypeId::ARRAY:
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+		                        "target array cast does not enforce the fixed length");
+		return type.ToString();
+	case LogicalTypeId::LIST: {
 		CheckArrayTypeForDialect(type, dialect);
 		auto child = RenderCastTargetType(NestedSequenceChildType(type), dialect);
 		switch (dialect) {

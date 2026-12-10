@@ -486,6 +486,17 @@ FROM lpts_query($$SELECT x FROM (VALUES ('x'), (NULL)) t(x)$$);
 ----
 true	true
 
+# Spark's variable-length array cast cannot reproduce DuckDB's fixed-length type checks.
+statement error
+SELECT sql FROM lpts_query('SELECT TRY_CAST(vals AS INTEGER[2]) FROM events');
+----
+target array cast does not enforce the fixed length
+
+statement error
+SELECT sql FROM lpts_query('SELECT TRY_CAST([vals] AS INTEGER[2][]) FROM events');
+----
+target array cast does not enforce the fixed length
+
 statement ok
 SET lpts_dialect = 'duckdb';
 
