@@ -250,6 +250,20 @@ FROM lpts_query('SELECT count(*) FROM compiler_edges');
 ----
 true	true	true
 
+# DuckDB can rewrite a partition count as a grouped aggregate and join.
+query II
+SELECT sql LIKE '%count(*)%', sql LIKE '%count(%name)%'
+FROM lpts_query('SELECT count(*) OVER (PARTITION BY id), count(name) OVER (PARTITION BY id) FROM users');
+----
+true	true
+
+# An ordered running count still goes through the window renderer.
+query I
+SELECT sql LIKE '%count(*) OVER (%'
+FROM lpts_query('SELECT count(*) OVER (PARTITION BY name ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM users');
+----
+true
+
 query II
 SELECT sql LIKE '%CAST(d AS STRING)%' AS varchar_cast_is_string,
        sql NOT LIKE '%"substring"(%' AS substring_is_not_quoted
