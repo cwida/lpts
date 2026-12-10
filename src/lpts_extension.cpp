@@ -474,7 +474,8 @@ static unique_ptr<LogicalOperator> PlanQuery(ClientContext &context, const strin
                                              bool check_cte_depth = false) {
 	SqlDialect input_dialect = ReadInputDialect(context);
 	string normalized = NormalizeInputSqlToDuckDB(query, input_dialect);
-	if (check_cte_depth) {
+	// Check caller SQL before DuckDB walks its expressions. Standalone rewrites have already been checked.
+	if (!native_optimizer || check_cte_depth) {
 		CheckLptsSqlNesting(normalized);
 	}
 	Parser parser(context);

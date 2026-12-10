@@ -1070,18 +1070,20 @@ void CheckLptsSqlNesting(const string &sql) {
 	constexpr idx_t MAX_SQL_NESTING = 192;
 	idx_t paren_depth = 0;
 	idx_t case_depth = 0;
-	for (idx_t i = 0; i < sql.size(); i++) {
-		idx_t end;
-		if (TryReadSkippableSqlSpan(sql, i, end)) {
-			i = end - 1;
-		} else if (sql[i] == '(') {
-			paren_depth++;
-		} else if (sql[i] == ')' && paren_depth > 0) {
-			paren_depth--;
-		} else if ((sql[i] == 'C' || sql[i] == 'c') && MatchesKeywordAt(sql, i, "case")) {
-			case_depth++;
-		} else if (case_depth && (sql[i] == 'E' || sql[i] == 'e') && MatchesKeywordAt(sql, i, "end")) {
-			case_depth--;
+	for (const auto &token : Parser::Tokenize(sql)) {
+		const auto i = token.start;
+		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) {
+			if (sql[i] == '(') {
+				paren_depth++;
+			} else if (sql[i] == ')' && paren_depth > 0) {
+				paren_depth--;
+			}
+		} else if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) {
+			if (MatchesKeywordAt(sql, i, "case")) {
+				case_depth++;
+			} else if (case_depth && MatchesKeywordAt(sql, i, "end")) {
+				case_depth--;
+			}
 		}
 		if (paren_depth + case_depth > MAX_SQL_NESTING) {
 			ThrowSqlDepth("SQL nesting", paren_depth + case_depth, MAX_SQL_NESTING);

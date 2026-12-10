@@ -224,7 +224,7 @@ LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
 statement ok
 RESET lpts_merge_pipeline;
 
-# Scalar nesting in serialized expressions also contributes to stack use.
+# Refuse deeply nested input before asking DuckDB to plan it.
 statement error
 SELECT sql FROM lpts_query('SELECT ' || repeat('-(', 210) || 'id' || repeat(')', 210) || ' FROM t');
 ----
@@ -249,11 +249,18 @@ FROM lpts_query('SELECT ''' || repeat('(', 210) || ''' AS literal');
 ----
 true
 
-# The recursive comparison adds nesting around SQL that fits on its own.
+query I
+SELECT contains(sql, repeat('(', 210))
+FROM lpts_query('SELECT $text$' || repeat('(', 210) || '$text$ AS literal');
+----
+true
+
+# The recursive comparison adds WITH definitions around SQL that fits on its own.
 statement ok
 SET VARIABLE recursive_near_limit = (
-    SELECT 'WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 3) SELECT ' ||
-           repeat('-(', 190) || 'x' || repeat(')', 190) || ' AS x FROM seq'
+    SELECT 'WITH RECURSIVE seq(n) AS (SELECT id FROM t UNION ALL SELECT n + 1 FROM seq WHERE n < 3) ' ||
+           'SELECT n FROM seq' || string_agg(' UNION ALL SELECT id + ' || i || ' FROM t', '' ORDER BY i)
+    FROM range(635) AS r(i)
 );
 
 query I
@@ -264,7 +271,7 @@ true
 statement error
 FROM query(getvariable('recursive_near_limit'));
 ----
-LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
 
 # A repeated NOT MATERIALIZED CTE doubles the optimized tree at each level.
 # Reuse its constant scans as well as its SELECT blocks so SQL size stays linear.
