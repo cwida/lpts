@@ -2692,12 +2692,12 @@ private:
 						values_str << ", ";
 					}
 					const auto value = rows.GetValue(column_ids[col_idx], row_idx);
-					// ToSQLString doubles quotes; a backslash-escaping dialect needs its own string quoting.
-					const bool dialect_string = !IsDuckDBDialect(dialect) && !value.IsNull() &&
-					                            value.type().id() == LogicalTypeId::VARCHAR &&
-					                            StringValue::Get(value) != string(1, '\0');
-					values_str << (dialect_string ? DialectQuoteString(StringValue::Get(value), dialect)
-					                              : value.ToSQLString());
+					const auto type = value.type().id();
+					const bool dialect_literal =
+					    !IsDuckDBDialect(dialect) && !value.IsNull() &&
+					    (type == LogicalTypeId::VARCHAR || type == LogicalTypeId::LIST || type == LogicalTypeId::ARRAY);
+					values_str << (dialect_literal ? LptsExpressionRenderer::RenderValueForDialect(value, dialect)
+					                               : value.ToSQLString());
 				}
 				values_str << ")";
 			}

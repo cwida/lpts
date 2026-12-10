@@ -96,16 +96,26 @@ bool DialectUsesBackslashStringEscapes(SqlDialect dialect) {
 	       dialect == SqlDialect::MYSQL_MARIADB || dialect == SqlDialect::SNOWFLAKE || dialect == SqlDialect::REDSHIFT;
 }
 
-string DialectQuoteString(const string &value, SqlDialect dialect) {
+static string QuoteLiteral(const string &value, SqlDialect dialect, char quote) {
 	const bool backslash_escapes = DialectUsesBackslashStringEscapes(dialect);
 	const bool doubled_quote = !backslash_escapes || dialect == SqlDialect::MYSQL_MARIADB ||
 	                           dialect == SqlDialect::SNOWFLAKE || dialect == SqlDialect::REDSHIFT;
 	string result;
 	result.reserve(value.size() + 2);
-	result += '\'';
+	result += quote;
 	for (char c : value) {
-		if (c == '\'') {
-			result += doubled_quote ? "''" : "\\'";
+		if (c == '\0') {
+			if (dialect == SqlDialect::SPARK) {
+				result += "\\0";
+			} else if (dialect == SqlDialect::BIGQUERY) {
+				result += "\\x00";
+			} else {
+				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", "VARCHAR", "DialectQuoteString",
+				                        "cannot represent a NUL in a string literal");
+			}
+		} else if (c == quote) {
+			result += doubled_quote ? quote : '\\';
+			result += quote;
 		} else if (c == '\\' && backslash_escapes) {
 			result += "\\\\";
 		} else if (c == '\n' && dialect == SqlDialect::BIGQUERY) {
@@ -116,8 +126,12 @@ string DialectQuoteString(const string &value, SqlDialect dialect) {
 			result += c;
 		}
 	}
-	result += '\'';
+	result += quote;
 	return result;
+}
+
+string DialectQuoteString(const string &value, SqlDialect dialect) {
+	return QuoteLiteral(value, dialect, '\'');
 }
 
 idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect) {
@@ -128,7 +142,8 @@ idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect) {
 	if (quote != '\'' && quote != '"' && (quote != '`' || !DialectUsesBacktickQuotedIdentifiers(dialect))) {
 		return pos;
 	}
-	const bool backslash_escapes = quote == '\'' && DialectUsesBackslashStringEscapes(dialect);
+	const bool bigquery_identifier = quote == '`' && dialect == SqlDialect::BIGQUERY;
+	const bool backslash_escapes = bigquery_identifier || (quote == '\'' && DialectUsesBackslashStringEscapes(dialect));
 	idx_t i = pos + 1;
 	while (i < sql.size()) {
 		if (backslash_escapes && sql[i] == '\\') {
@@ -136,7 +151,7 @@ idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect) {
 			continue;
 		}
 		if (sql[i] == quote) {
-			if (i + 1 < sql.size() && sql[i + 1] == quote) {
+			if (!bigquery_identifier && i + 1 < sql.size() && sql[i + 1] == quote) {
 				i += 2;
 				continue;
 			}
@@ -153,6 +168,9 @@ string DialectQuoteIdent(const string &name, SqlDialect dialect) {
 	if (name.find('\0') != string::npos) {
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_IDENTIFIER", dialect, "identifier", "<contains NUL byte>",
 		                        "DialectQuoteIdent", "an identifier containing a NUL byte cannot be written in SQL");
+	}
+	if (dialect == SqlDialect::BIGQUERY) {
+		return QuoteLiteral(name, dialect, '`');
 	}
 	if (DialectUsesBacktickQuotedIdentifiers(dialect)) {
 		std::ostringstream out;

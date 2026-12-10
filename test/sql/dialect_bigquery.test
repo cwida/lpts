@@ -119,6 +119,35 @@ FROM lpts_query('SELECT id FROM quote_lits WHERE note = ''line' || chr(10) || 'o
 ----
 true	false
 
+# Both folded arrays and materialized VALUES rows use target quoting for their elements.
+query II
+SELECT contains(sql, $$['a\\tb']$$), NOT contains(sql, $$['a\tb']$$)
+FROM lpts_query($$SELECT ['a\tb'] AS xs$$);
+----
+true	true
+
+query II
+SELECT contains(sql, $$VALUES (['a\\tb']), (['c'])$$), NOT contains(sql, $$['a\tb']$$)
+FROM lpts_query($$SELECT xs FROM (VALUES (['a\tb']), (['c'])) t(xs) WHERE xs <> ['d']$$);
+----
+true	true
+
+query II
+SELECT contains(sql, $$'a\x00b'$$), NOT contains(sql, chr(0))
+FROM lpts_query($$SELECT 'a' || chr(0) || 'b' AS v$$);
+----
+true	true
+
+# BigQuery escapes backslashes and embedded backticks in quoted identifiers.
+statement ok
+CREATE TABLE quoted_identifier_lit(id INT, "a\`t0_id" VARCHAR);
+
+query I
+SELECT contains(sql, $$(`a\\\`t0_id`) = ('t0_id')$$)
+FROM lpts_query($$SELECT id FROM quoted_identifier_lit WHERE "a\`t0_id" = 't0_id'$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

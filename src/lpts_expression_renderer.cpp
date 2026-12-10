@@ -318,7 +318,7 @@ static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_ty
 	}
 }
 
-static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
+string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDialect dialect) {
 	if (TypeContainsAggregateState(value.type())) {
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", value.type().ToString(), "BOUND_CONSTANT",
 		                        "an aggregate-state constant does not retain the SQL aggregate needed to rebuild it");
@@ -340,7 +340,7 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 	switch (value.type().id()) {
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
-		if (dialect != SqlDialect::SPARK) {
+		if (dialect != SqlDialect::SPARK && dialect != SqlDialect::BIGQUERY) {
 			return value.ToSQLString();
 		}
 		const auto &children = NestedSequenceChildren(value);
@@ -349,7 +349,8 @@ static string RenderValueForDialect(const Value &value, SqlDialect dialect) {
 		for (const auto &child : children) {
 			elements.push_back(RenderValueForDialect(child, dialect));
 		}
-		return "array(" + StringUtil::Join(elements, ", ") + ")";
+		const auto joined = StringUtil::Join(elements, ", ");
+		return dialect == SqlDialect::SPARK ? "array(" + joined + ")" : "[" + joined + "]";
 	}
 	case LogicalTypeId::DATE:
 		return "DATE " + DialectQuoteString(value.ToString(), dialect);
@@ -427,7 +428,7 @@ static string RenderConstantForDialect(const BoundConstantExpression &constant, 
 	if (IsDuckDBDialect(dialect)) {
 		return RenderDuckDBConstant(constant.GetValue());
 	}
-	return RenderValueForDialect(constant.GetValue(), dialect);
+	return LptsExpressionRenderer::RenderValueForDialect(constant.GetValue(), dialect);
 }
 
 static string RenderComparisonForDialect(const string &lhs, const string &rhs, ExpressionType comparison,

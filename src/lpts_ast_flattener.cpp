@@ -1013,8 +1013,13 @@ private:
 			LPTS_DEBUG_PRINT("[LPTS-CTE] CteRef: scan_" + std::to_string(my_index) + " -> SELECT FROM '" +
 			                 body_lpts_name + "'");
 			// scan_N(ref_col1, ...) AS (SELECT body_col1, ... FROM body_lpts_name)
-			return make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, "", vector<string>(), body_lpts_name, 0,
-			                          vector<string>(), body_lpts_cols);
+			auto scan = make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, "", vector<string>(),
+			                               body_lpts_name, 0, vector<string>(), body_lpts_cols);
+			if (DialectUsesBacktickQuotedIdentifiers(dialect)) {
+				// These are generated bindings and still need to follow the producer's renames.
+				scan->column_is_expression.assign(body_lpts_cols.size(), true);
+			}
+			return scan;
 		}
 
 		// DelimJoin: special ordering — flatten outer (left) child first, then register the

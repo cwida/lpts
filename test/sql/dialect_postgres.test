@@ -300,6 +300,12 @@ FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHER
 ----
 true	true	false
 
+# PostgreSQL text cannot carry a NUL.
+statement error
+SELECT sql FROM lpts_query($$SELECT 'a' || chr(0) || 'b' AS v$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
 statement ok
 SET lpts_dialect = 'duckdb';
 
