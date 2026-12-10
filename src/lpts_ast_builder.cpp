@@ -2027,19 +2027,12 @@ private:
 					// EXPORT_STATE)` does.
 					agg_str << "(";
 				}
-				// `count_star()` is DuckDB's spelling of `COUNT(*)`; no other dialect has that
-				// routine, so emitting it verbatim fails with "Cannot resolve routine
-				// count_star". The star is not a child expression, so the call is written out
-				// here rather than going through the name remap.
-				// Aggregates did NOT go through the dialect remap: the aggregate path emitted
-				// ba.function.name verbatim, so any DuckDB-only aggregate (arg_min, ...) reached
-				// the target as an unknown routine. count_star keeps its own case below because
-				// a name remap cannot express the star.
+				// A name remap cannot restore the star because DuckDB stores it with no child expression.
+				const bool render_count_star = !is_export_state && dialect != SqlDialect::DUCKDB &&
+				                               LptsExpressionRenderer::IsCountStar(agg_name, ba.GetChildren().size());
 				if (agg_name != "count_star") {
 					agg_name = RemapFunctionNameForDialect(agg_name, dialect);
 				}
-				const bool render_count_star = agg_name == "count_star" && ba.GetChildren().empty() &&
-				                               !is_export_state && dialect != SqlDialect::DUCKDB;
 				const string agg_emit_name =
 				    LptsExpressionRenderer::FunctionNameForDialect(ba.Function(), agg_name, dialect);
 				if (render_count_star) {

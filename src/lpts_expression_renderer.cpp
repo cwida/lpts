@@ -964,6 +964,11 @@ string UnquotedDatetimeUnitLiteral(const unique_ptr<Expression> &arg) {
 
 } // namespace
 
+bool LptsExpressionRenderer::IsCountStar(const string &name, idx_t argument_count) {
+	// DuckDB represents COUNT(*) as either count_star or the nullary count overload.
+	return argument_count == 0 && (name == "count_star" || name == "count");
+}
+
 string LptsExpressionRenderer::WindowFunctionName(const BoundWindowExpression &window) const {
 	if (window.AggregateFunction()) {
 		string agg_name = window.AggregateFunction()->GetName().GetIdentifierName();
@@ -1163,8 +1168,8 @@ string LptsExpressionRenderer::WindowExpressionToAliasedString(const BoundWindow
 	}
 	std::ostringstream result;
 	result << WindowFunctionName(window) << "(";
-	if (window.AggregateFunction() && window.AggregateFunction()->GetName().GetIdentifierName() == "count_star" &&
-	    window.GetChildren().empty()) {
+	if (window.AggregateFunction() &&
+	    IsCountStar(window.AggregateFunction()->GetName().GetIdentifierName(), window.GetChildren().size())) {
 		result << "*";
 	}
 	for (idx_t i = 0; i < window.GetChildren().size(); i++) {
