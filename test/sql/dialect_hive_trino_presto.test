@@ -226,6 +226,11 @@ FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHER
 ----
 true	true	false
 
+query I
+SELECT contains(sql, 'CAST(NULL AS ARRAY(REAL))') FROM lpts_query('SELECT NULL::FLOAT[]');
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

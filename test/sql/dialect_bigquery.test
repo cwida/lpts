@@ -169,6 +169,12 @@ SELECT contains(sql, 'CAST(NULL AS ARRAY<FLOAT64>)') FROM lpts_query('SELECT NUL
 ----
 true
 
+query II
+SELECT contains(sql, 'CAST(NULL AS ARRAY<NUMERIC>)'), contains(sql, 'CAST(NULL AS ARRAY<BIGNUMERIC>)')
+FROM lpts_query('SELECT NULL::DECIMAL(8,2)[], NULL::DECIMAL(38,2)[]');
+----
+true	true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

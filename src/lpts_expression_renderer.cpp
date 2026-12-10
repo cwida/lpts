@@ -286,7 +286,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::BIGINT:
 		return "BIGINT";
 	case LogicalTypeId::FLOAT:
-		return "FLOAT";
+		if (dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES) {
+			return "REAL";
+		}
+		return dialect == SqlDialect::BIGQUERY ? "FLOAT64" : "FLOAT";
 	case LogicalTypeId::DOUBLE:
 		if (dialect == SqlDialect::POSTGRES) {
 			return "DOUBLE PRECISION";
@@ -321,6 +324,11 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 
 // An array literal's type annotation does not translate an ordinary DuckDB cast.
 static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
+	if (dialect == SqlDialect::BIGQUERY && type.id() == LogicalTypeId::DECIMAL) {
+		const auto scale = DecimalType::GetScale(type);
+		const auto integer_digits = DecimalType::GetWidth(type) - scale;
+		return scale <= 9 && integer_digits <= 29 ? "NUMERIC" : "BIGNUMERIC";
+	}
 	if (type.id() != LogicalTypeId::LIST) {
 		return RenderCastTargetType(type, dialect);
 	}
