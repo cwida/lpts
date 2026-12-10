@@ -459,6 +459,16 @@ true
 statement ok
 SET lpts_dialect = 'duckdb';
 
+# Backticks keep apostrophes, backslashes, and doubled backticks inside the identifier.
+statement ok
+CREATE TABLE quoted_identifier_lit(id INT, "'\'" VARCHAR, "``'\'" VARCHAR);
+
+query II
+SELECT contains(sql, $$(`'\'`) = ('t0_id')$$), contains(sql, $$(`````'\'`) = ('t0_id')$$)
+FROM lpts_query($$SELECT id FROM quoted_identifier_lit WHERE "'\'" = 't0_id' AND "``'\'" = 't0_id'$$);
+----
+true	true
+
 # DuckDB output keeps SQL-standard doubling and leaves a backslash alone.
 query IIII
 SELECT contains(sql, $$!= ('it''s a \ path')$$),

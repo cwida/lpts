@@ -60,7 +60,7 @@ bool DialectUsesBackslashStringEscapes(SqlDialect dialect);
 ///   literal, so newline and carriage return are written `\n` and `\r`.
 string DialectQuoteString(const string &value, SqlDialect dialect);
 
-/// If `sql[pos]` opens a single- or double-quoted token, return the position just past its closing quote
+/// If `sql[pos]` opens a string literal or quoted identifier, return the position just past its closing quote
 /// (or `sql.size()` when unterminated); otherwise return `pos`. A doubled quote stays inside the token, and in a
 /// backslash-escaping dialect a backslash inside a single-quoted literal escapes the next character.
 idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect);

@@ -121,10 +121,13 @@ string DialectQuoteString(const string &value, SqlDialect dialect) {
 }
 
 idx_t DialectSkipQuotedToken(const string &sql, idx_t pos, SqlDialect dialect) {
-	if (pos >= sql.size() || (sql[pos] != '\'' && sql[pos] != '"')) {
+	if (pos >= sql.size()) {
 		return pos;
 	}
 	const char quote = sql[pos];
+	if (quote != '\'' && quote != '"' && (quote != '`' || !DialectUsesBacktickQuotedIdentifiers(dialect))) {
+		return pos;
+	}
 	const bool backslash_escapes = quote == '\'' && DialectUsesBackslashStringEscapes(dialect);
 	idx_t i = pos + 1;
 	while (i < sql.size()) {

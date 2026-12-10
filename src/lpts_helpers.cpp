@@ -331,7 +331,7 @@ string StripGeneratedTablePrefix(const string &name) {
 }
 
 string SwallowSelfAlias(const string &sql, SqlDialect dialect) {
-	// Tokenize: single-quoted strings ('o', skipped as operands), double-quoted identifiers ('i'),
+	// Tokenize: single-quoted strings ('o', skipped as operands), quoted identifiers ('i'),
 	// bare identifiers ('i'), whitespace ('s'), everything else ('o').
 	struct Tok {
 		char kind;
@@ -342,10 +342,10 @@ string SwallowSelfAlias(const string &sql, SqlDialect dialect) {
 	size_t i = 0;
 	while (i < n) {
 		const char c = sql[i];
-		if (c == '\'' || c == '"') {
-			const size_t start = i;
-			i = DialectSkipQuotedToken(sql, i, dialect);
-			toks.push_back({c == '"' ? 'i' : 'o', sql.substr(start, i - start)});
+		const auto quoted_end = DialectSkipQuotedToken(sql, i, dialect);
+		if (quoted_end != i) {
+			toks.push_back({c == '\'' ? 'o' : 'i', sql.substr(i, quoted_end - i)});
+			i = quoted_end;
 		} else if (IsIdentifierStart(c)) {
 			const size_t start = i++;
 			while (i < n && IsIdentifierChar(sql[i])) {
@@ -406,10 +406,10 @@ string SubstituteColumnTokens(const string &sql, const std::unordered_map<string
 	while (i < n) {
 		const char c = sql[i];
 		// Copy quoted string / identifier literals verbatim (doubled-quote and dialect backslash escapes).
-		if (c == '\'' || c == '"') {
-			const size_t start = i;
-			i = DialectSkipQuotedToken(sql, i, dialect);
-			out.append(sql, start, i - start);
+		const auto quoted_end = DialectSkipQuotedToken(sql, i, dialect);
+		if (quoted_end != i) {
+			out.append(sql, i, quoted_end - i);
+			i = quoted_end;
 			continue;
 		}
 		// Greedily consume a maximal identifier token and try to replace it as a whole.

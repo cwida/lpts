@@ -337,8 +337,9 @@ string BuildReuseSignature(const CteNode &node, const string &body) {
 template <class CALLBACK>
 void VisitIdentifierTokenPositions(const string &sql, SqlDialect dialect, CALLBACK &&callback) {
 	for (idx_t i = 0; i < sql.size();) {
-		if (sql[i] == '\'' || sql[i] == '"') {
-			i = DialectSkipQuotedToken(sql, i, dialect);
+		const auto quoted_end = DialectSkipQuotedToken(sql, i, dialect);
+		if (quoted_end != i) {
+			i = quoted_end;
 			continue;
 		}
 		const auto c = static_cast<unsigned char>(sql[i]);
