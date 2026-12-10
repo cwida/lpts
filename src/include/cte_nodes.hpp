@@ -266,6 +266,7 @@ class ProjectNode : public CteNode {
 public:
 	~ProjectNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 	// Constructor.
 	ProjectNode(const size_t index, vector<string> cte_column_names, string _child_cte_name,
 	            vector<string> _column_names, const size_t _table_index)

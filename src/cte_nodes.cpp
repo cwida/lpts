@@ -919,6 +919,10 @@ bool ProjectNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	return true;
 }
 
+vector<string> ProjectNode::CteReads(SqlDialect dialect) const {
+	return {child_cte_name};
+}
+
 string ProjectNode::ToQuery(SqlDialect dialect) {
 	vector<string> items;
 	string tail;

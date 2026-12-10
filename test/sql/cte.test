@@ -170,18 +170,18 @@ SELECT MIN(x) FROM c39;
 ----
 40
 
-# The generated list can be narrow enough while its lazy-binding dependency chain is too deep.
-# Use several operators per input CTE so the input query binds on a small stack.
+# A narrow list can still have a long dependency chain. Materialized input CTEs
+# let DuckDB bind each definition without expanding the whole input chain.
 statement ok
 SET lpts_merge_pipeline = false;
 
 statement ok
 SET VARIABLE deep_cte_chain = (
-    SELECT 'WITH c0 AS (SELECT id AS x FROM t), ' ||
-           string_agg('c' || i || ' AS (SELECT x + 1 AS x FROM c' || (i - 1) ||
+    SELECT 'WITH c0 AS MATERIALIZED (SELECT id AS x FROM t), ' ||
+           string_agg('c' || i || ' AS MATERIALIZED (SELECT x + 1 AS x FROM c' || (i - 1) ||
                       ' GROUP BY x HAVING sum(x) > -1 ORDER BY x DESC LIMIT ' || (i + 10) || ')', ', ' ORDER BY i) ||
-           ' SELECT x FROM c45'
-    FROM range(1, 46) AS r(i)
+           ' SELECT x FROM c35'
+    FROM range(1, 36) AS r(i)
 );
 
 statement error
