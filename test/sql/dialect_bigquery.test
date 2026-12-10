@@ -164,6 +164,11 @@ SELECT sql FROM lpts_query($$SELECT [['x']] AS v$$);
 ----
 BigQuery does not support arrays of arrays
 
+query I
+SELECT contains(sql, 'CAST(NULL AS ARRAY<FLOAT64>)') FROM lpts_query('SELECT NULL::DOUBLE[]');
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

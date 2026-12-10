@@ -331,6 +331,16 @@ WHERE v IN ({'a': 'a' || chr(0) || 'b'}, {'a':'c'}, {'a':'d'}, {'a':'e'}, {'a':'
 ----
 LPTS_UNSUPPORTED_LITERAL
 
+statement error
+SELECT sql FROM lpts_query('SELECT unnest([[1,2],[3,4]])');
+----
+PostgreSQL multidimensional arrays flatten nested list elements
+
+query I
+SELECT contains(sql, 'CAST(NULL AS DOUBLE PRECISION[])') FROM lpts_query('SELECT NULL::DOUBLE[]');
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

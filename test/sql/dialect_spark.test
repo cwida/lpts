@@ -495,7 +495,18 @@ target array cast does not enforce the fixed length
 statement error
 SELECT sql FROM lpts_query('SELECT TRY_CAST([vals] AS INTEGER[2][]) FROM events');
 ----
-target array cast does not enforce the fixed length
+LPTS_UNSUPPORTED_TYPE: dialect=spark feature=type name=INTEGER[2][] context=BOUND_CAST
+
+statement ok
+CREATE TABLE array_strings(s VARCHAR);
+
+statement ok
+INSERT INTO array_strings VALUES ('[1,2]');
+
+statement error
+SELECT sql FROM lpts_query('SELECT CAST(s AS INTEGER[]) FROM array_strings');
+----
+no verified target dialect cast type mapping
 
 statement ok
 SET lpts_dialect = 'duckdb';

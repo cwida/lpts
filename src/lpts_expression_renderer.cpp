@@ -236,9 +236,14 @@ static bool UsesArrowLambdaSyntax(SqlDialect dialect) {
 
 static void CheckArrayTypeForDialect(const LogicalType &type, SqlDialect dialect) {
 	const auto element = NestedSequenceChildType(type).id();
-	if (dialect == SqlDialect::BIGQUERY && (element == LogicalTypeId::LIST || element == LogicalTypeId::ARRAY)) {
+	if (element != LogicalTypeId::LIST && element != LogicalTypeId::ARRAY) {
+		return;
+	}
+	if (dialect == SqlDialect::BIGQUERY || dialect == SqlDialect::POSTGRES) {
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "ARRAY",
-		                        "BigQuery does not support arrays of arrays");
+		                        dialect == SqlDialect::BIGQUERY
+		                            ? "BigQuery does not support arrays of arrays"
+		                            : "PostgreSQL multidimensional arrays flatten nested list elements");
 	}
 }
 
@@ -262,26 +267,6 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
 		                        "target array cast does not enforce the fixed length");
 		return type.ToString();
-	case LogicalTypeId::LIST: {
-		CheckArrayTypeForDialect(type, dialect);
-		auto child = RenderCastTargetType(NestedSequenceChildType(type), dialect);
-		switch (dialect) {
-		case SqlDialect::BIGQUERY:
-		case SqlDialect::SPARK:
-		case SqlDialect::HIVE:
-			return "ARRAY<" + child + ">";
-		case SqlDialect::POSTGRES:
-			return child + "[]";
-		case SqlDialect::FELDERA:
-			return child + " ARRAY";
-		case SqlDialect::TRINO_PRESTO:
-			return "ARRAY(" + child + ")";
-		default:
-			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
-			                        "no verified target dialect array type mapping");
-		}
-		break;
-	}
 	case LogicalTypeId::BOOLEAN:
 		return "BOOLEAN";
 	case LogicalTypeId::TINYINT:
@@ -303,7 +288,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::FLOAT:
 		return "FLOAT";
 	case LogicalTypeId::DOUBLE:
-		return "DOUBLE";
+		if (dialect == SqlDialect::POSTGRES) {
+			return "DOUBLE PRECISION";
+		}
+		return dialect == SqlDialect::BIGQUERY ? "FLOAT64" : "DOUBLE";
 	case LogicalTypeId::DECIMAL:
 		return type.ToString();
 	case LogicalTypeId::VARCHAR:
@@ -328,6 +316,33 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
 		                        "no verified target dialect cast type mapping");
 		return type.ToString();
+	}
+}
+
+// An array literal's type annotation does not translate an ordinary DuckDB cast.
+static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
+	if (type.id() != LogicalTypeId::LIST) {
+		return RenderCastTargetType(type, dialect);
+	}
+	if (dialect == SqlDialect::HIVE) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", type.ToString(), "ARRAY",
+		                        "Hive cannot cast an expression to annotate an array literal");
+	}
+	CheckArrayTypeForDialect(type, dialect);
+	auto child = RenderLiteralType(NestedSequenceChildType(type), dialect);
+	switch (dialect) {
+	case SqlDialect::BIGQUERY:
+	case SqlDialect::SPARK:
+		return "ARRAY<" + child + ">";
+	case SqlDialect::POSTGRES:
+		return child + "[]";
+	case SqlDialect::FELDERA:
+		return child + " ARRAY";
+	case SqlDialect::TRINO_PRESTO:
+		return "ARRAY(" + child + ")";
+	default:
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
+		                        "no verified target dialect array type mapping");
 	}
 	return type.ToString();
 }
@@ -361,7 +376,7 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 	if (value.IsNull()) {
 		// An untyped NULL literal (SQLNULL) has no target-dialect cast type; emit a
 		// bare NULL, which is valid in every non-DuckDB dialect. Casting it to its own
-		// "NULL" type would hit the RenderCastTargetType whitelist and fail (e.g. the
+		// "NULL" type would hit the type whitelist and fail (e.g. the
 		// to_date/to_timestamp shim's CASE ... THEN NULL branches). Typed NULLs keep
 		// their explicit CAST so downstream type inference is preserved.
 		if (value.type().id() == LogicalTypeId::SQLNULL) {
@@ -370,7 +385,7 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		if (dialect == SqlDialect::SPARK && value.type().id() == LogicalTypeId::HUGEINT) {
 			return "CAST(NULL AS DECIMAL(38,0))";
 		}
-		return "CAST(NULL AS " + RenderCastTargetType(value.type(), dialect) + ")";
+		return "CAST(NULL AS " + RenderLiteralType(value.type(), dialect) + ")";
 	}
 	switch (value.type().id()) {
 	case LogicalTypeId::LIST:
@@ -394,10 +409,10 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		auto literal = call ? "array(" + joined + ")" : (array_keyword ? "ARRAY[" : "[") + joined + "]";
 		if (children.empty()) {
 			if (dialect == SqlDialect::BIGQUERY) {
-				return RenderCastTargetType(value.type(), dialect) + literal;
+				return RenderLiteralType(value.type(), dialect) + literal;
 			}
 			if (array_keyword || dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE) {
-				return "CAST(" + literal + " AS " + RenderCastTargetType(value.type(), dialect) + ")";
+				return "CAST(" + literal + " AS " + RenderLiteralType(value.type(), dialect) + ")";
 			}
 		}
 		return literal;

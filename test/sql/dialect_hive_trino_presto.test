@@ -210,6 +210,11 @@ SELECT contains(sql, $$array('x', CAST(NULL AS STRING))$$) FROM lpts_query($$SEL
 ----
 true
 
+statement error
+SELECT sql FROM lpts_query('SELECT []::VARCHAR[]');
+----
+Hive cannot cast an expression to annotate an array literal
+
 statement ok
 SET lpts_dialect = 'trino';
 
