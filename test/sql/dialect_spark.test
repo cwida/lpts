@@ -480,6 +480,12 @@ FROM lpts_query($$SELECT 'a' || chr(0) || '12' AS v$$);
 ----
 true	true
 
+query II
+SELECT contains(sql, $$CAST(NULL AS STRING)$$), NOT contains(sql, $$NULL::VARCHAR$$)
+FROM lpts_query($$SELECT x FROM (VALUES ('x'), (NULL)) t(x)$$);
+----
+true	true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

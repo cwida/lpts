@@ -205,6 +205,11 @@ FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHER
 ----
 true	true	false
 
+query I
+SELECT contains(sql, $$array('x', CAST(NULL AS STRING))$$) FROM lpts_query($$SELECT ['x', NULL] AS v$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'trino';
 

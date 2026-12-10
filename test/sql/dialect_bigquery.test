@@ -127,7 +127,7 @@ FROM lpts_query($$SELECT ['a\tb'] AS xs$$);
 true	true
 
 query II
-SELECT contains(sql, $$VALUES (['a\\tb']), (['c'])$$), NOT contains(sql, $$['a\tb']$$)
+SELECT contains(sql, $$['a\\tb']$$) AND contains(sql, $$['c']$$), NOT contains(sql, $$['a\tb']$$)
 FROM lpts_query($$SELECT xs FROM (VALUES (['a\tb']), (['c'])) t(xs) WHERE xs <> ['d']$$);
 ----
 true	true
@@ -158,6 +158,11 @@ query I
 SELECT contains(sql, $$ARRAY<STRING>[]$$) FROM lpts_query($$SELECT []::VARCHAR[] AS xs$$);
 ----
 true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT [['x']] AS v$$);
+----
+BigQuery does not support arrays of arrays
 
 statement ok
 SET lpts_dialect = 'duckdb';

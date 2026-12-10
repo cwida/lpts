@@ -164,6 +164,11 @@ SELECT contains(sql, $$['a\\tb']$$) FROM lpts_query($$SELECT ['a\tb'] AS xs$$);
 ----
 true
 
+query I
+SELECT contains(sql, $${'v': 'a\\tb'}$$) FROM lpts_query($$SELECT {'v': 'a\tb'} AS v$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

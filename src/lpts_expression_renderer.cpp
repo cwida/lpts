@@ -234,6 +234,14 @@ static bool UsesArrowLambdaSyntax(SqlDialect dialect) {
 	return dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::TRINO_PRESTO;
 }
 
+static void CheckArrayTypeForDialect(const LogicalType &type, SqlDialect dialect) {
+	const auto element = NestedSequenceChildType(type).id();
+	if (dialect == SqlDialect::BIGQUERY && (element == LogicalTypeId::LIST || element == LogicalTypeId::ARRAY)) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "ARRAY",
+		                        "BigQuery does not support arrays of arrays");
+	}
+}
+
 static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) {
 	// Types with no SQL syntax cannot be a cast target in ANY dialect: an unnamed struct
 	// (`STRUCT(INTEGER, INTEGER)`, from row(...) values — only reachable here when the cast is NOT a
@@ -252,15 +260,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	switch (type.id()) {
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
-		const auto &child_type = NestedSequenceChildType(type);
-		auto child = RenderCastTargetType(child_type, dialect);
+		CheckArrayTypeForDialect(type, dialect);
+		auto child = RenderCastTargetType(NestedSequenceChildType(type), dialect);
 		switch (dialect) {
 		case SqlDialect::BIGQUERY:
-			if (child_type.id() == LogicalTypeId::LIST || child_type.id() == LogicalTypeId::ARRAY) {
-				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", type.ToString(), "BOUND_CAST",
-				                        "BigQuery does not support arrays of arrays");
-			}
-			return "ARRAY<" + child + ">";
 		case SqlDialect::SPARK:
 		case SqlDialect::HIVE:
 			return "ARRAY<" + child + ">";
@@ -301,7 +304,9 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::DECIMAL:
 		return type.ToString();
 	case LogicalTypeId::VARCHAR:
-		return dialect == SqlDialect::SPARK || dialect == SqlDialect::BIGQUERY ? "STRING" : "VARCHAR";
+		return dialect == SqlDialect::SPARK || dialect == SqlDialect::BIGQUERY || dialect == SqlDialect::HIVE
+		           ? "STRING"
+		           : "VARCHAR";
 	case LogicalTypeId::DATE:
 		return "DATE";
 	case LogicalTypeId::TIME:
@@ -371,6 +376,7 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
 			                        "BOUND_CONSTANT", "target dialect has no typed array literal");
 		}
+		CheckArrayTypeForDialect(value.type(), dialect);
 		const auto &children = NestedSequenceChildren(value);
 		vector<string> elements;
 		elements.reserve(children.size());
@@ -445,6 +451,19 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		}
 		return parts.size() == 1 ? parts[0] : "(" + StringUtil::Join(parts, " + ") + ")";
 	}
+	case LogicalTypeId::STRUCT:
+		if (dialect == SqlDialect::SNOWFLAKE) {
+			const auto &fields = StructType::GetChildTypes(value.type());
+			const auto &children = StructValue::GetChildren(value);
+			vector<string> entries;
+			entries.reserve(children.size());
+			for (idx_t i = 0; i < children.size(); i++) {
+				entries.push_back(DialectQuoteString(fields[i].first.GetIdentifierName(), dialect) + ": " +
+				                  RenderValueForDialect(children[i], dialect));
+			}
+			return "{" + StringUtil::Join(entries, ", ") + "}";
+		}
+		[[fallthrough]];
 	default: {
 		auto sql = value.ToSQLString();
 		if (sql.find('\0') != string::npos) {
