@@ -275,7 +275,7 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::DECIMAL:
 		return type.ToString();
 	case LogicalTypeId::VARCHAR:
-		return dialect == SqlDialect::SPARK ? "STRING" : "VARCHAR";
+		return dialect == SqlDialect::SPARK || dialect == SqlDialect::BIGQUERY ? "STRING" : "VARCHAR";
 	case LogicalTypeId::DATE:
 		return "DATE";
 	case LogicalTypeId::TIME:
@@ -340,8 +340,9 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 	switch (value.type().id()) {
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
-		if (dialect != SqlDialect::SPARK && dialect != SqlDialect::BIGQUERY) {
-			return value.ToSQLString();
+		if (dialect == SqlDialect::MYSQL_MARIADB) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "target dialect has no typed array literal");
 		}
 		const auto &children = NestedSequenceChildren(value);
 		vector<string> elements;
@@ -350,7 +351,13 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 			elements.push_back(RenderValueForDialect(child, dialect));
 		}
 		const auto joined = StringUtil::Join(elements, ", ");
-		return dialect == SqlDialect::SPARK ? "array(" + joined + ")" : "[" + joined + "]";
+		if (dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::REDSHIFT) {
+			return "array(" + joined + ")";
+		}
+		if (dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::FELDERA) {
+			return "ARRAY[" + joined + "]";
+		}
+		return "[" + joined + "]";
 	}
 	case LogicalTypeId::DATE:
 		return "DATE " + DialectQuoteString(value.ToString(), dialect);
@@ -373,7 +380,8 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::VARCHAR:
-		return DialectQuoteString(value.GetValue<string>(), dialect);
+	case LogicalTypeId::ENUM:
+		return DialectQuoteString(value.ToString(), dialect);
 	case LogicalTypeId::INTERVAL: {
 		const auto interval = value.GetValue<interval_t>();
 		vector<string> parts;
@@ -403,8 +411,14 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		}
 		return parts.size() == 1 ? parts[0] : "(" + StringUtil::Join(parts, " + ") + ")";
 	}
-	default:
-		return value.ToSQLString();
+	default: {
+		auto sql = value.ToSQLString();
+		if (sql.find('\0') != string::npos) {
+			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_LITERAL", dialect, "type", value.type().ToString(),
+			                        "BOUND_CONSTANT", "cannot emit a raw NUL in SQL");
+		}
+		return sql;
+	}
 	}
 }
 

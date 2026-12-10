@@ -2693,9 +2693,9 @@ private:
 					}
 					const auto value = rows.GetValue(column_ids[col_idx], row_idx);
 					const auto type = value.type().id();
-					const bool dialect_literal =
-					    !IsDuckDBDialect(dialect) && !value.IsNull() &&
-					    (type == LogicalTypeId::VARCHAR || type == LogicalTypeId::LIST || type == LogicalTypeId::ARRAY);
+					const bool dialect_literal = !IsDuckDBDialect(dialect) && !value.IsNull() &&
+					                             (type == LogicalTypeId::VARCHAR || type == LogicalTypeId::ENUM ||
+					                              type == LogicalTypeId::LIST || type == LogicalTypeId::ARRAY);
 					values_str << (dialect_literal ? LptsExpressionRenderer::RenderValueForDialect(value, dialect)
 					                               : value.ToSQLString());
 				}

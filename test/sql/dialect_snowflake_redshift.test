@@ -157,6 +157,14 @@ FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHER
 true	true	false
 
 statement ok
+SET lpts_dialect = 'snowflake';
+
+query I
+SELECT contains(sql, $$['a\\tb']$$) FROM lpts_query($$SELECT ['a\tb'] AS xs$$);
+----
+true
+
+statement ok
 SET lpts_dialect = 'duckdb';
 
 statement ok

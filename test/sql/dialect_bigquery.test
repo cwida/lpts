@@ -148,6 +148,12 @@ FROM lpts_query($$SELECT id FROM quoted_identifier_lit WHERE "a\`t0_id" = 't0_id
 ----
 true
 
+query I
+SELECT contains(sql, $$['x', CAST(NULL AS STRING)]$$)
+FROM lpts_query($$SELECT ['x', NULL] AS xs$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

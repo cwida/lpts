@@ -468,14 +468,15 @@ true	true
 
 # Column references to a materialized CTE must follow the generated header renames.
 query II
-SELECT contains(sql, $$t0_scan (id) AS$$), NOT contains(sql, $$`t1_id`$$)
+SELECT contains(sql, $$t0_scan (id) AS$$),
+       contains(sql, $$SELECT  id AS `id`$$) AND contains(sql, $$FROM    t0_scan$$)
 FROM lpts_query($$WITH c AS MATERIALIZED (SELECT id FROM quoted_identifier_lit) SELECT * FROM c$$);
 ----
 true	true
 
 query II
-SELECT contains(sql, $$'a\0b'$$), NOT contains(sql, chr(0))
-FROM lpts_query($$SELECT 'a' || chr(0) || 'b' AS v$$);
+SELECT contains(sql, $$'a\u000012'$$), NOT contains(sql, chr(0))
+FROM lpts_query($$SELECT 'a' || chr(0) || '12' AS v$$);
 ----
 true	true
 

@@ -106,7 +106,7 @@ static string QuoteLiteral(const string &value, SqlDialect dialect, char quote) 
 	for (char c : value) {
 		if (c == '\0') {
 			if (dialect == SqlDialect::SPARK) {
-				result += "\\0";
+				result += "\\u0000";
 			} else if (dialect == SqlDialect::BIGQUERY) {
 				result += "\\x00";
 			} else {

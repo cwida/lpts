@@ -306,6 +306,16 @@ SELECT sql FROM lpts_query($$SELECT 'a' || chr(0) || 'b' AS v$$);
 ----
 LPTS_UNSUPPORTED_LITERAL
 
+statement error
+SELECT sql FROM lpts_query($$SELECT ['a' || chr(0) || 'b'] AS xs$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
+statement error
+SELECT sql FROM lpts_query($$SELECT {'v': 'a' || chr(0) || 'b'} AS s$$);
+----
+LPTS_UNSUPPORTED_LITERAL
+
 statement ok
 SET lpts_dialect = 'duckdb';
 
