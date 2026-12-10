@@ -313,10 +313,11 @@ void AppendColumnAliases(std::ostringstream &s, const vector<string> &cols, size
 }
 
 /// Pretty-print a CTE header: "<name> (<wrapped column list>) AS [MATERIALIZED] (".
-string RenderCteHeader(const string &name, const vector<string> &cols, bool materialized, SqlDialect dialect) {
+string RenderCteHeader(const string &name, const vector<string> &cols, bool materialized, SqlDialect dialect,
+                       idx_t indent = 0) {
 	std::ostringstream s;
 	s << name;
-	AppendColumnAliases(s, cols, name.size());
+	AppendColumnAliases(s, cols, indent + name.size());
 	s << (materialized && SupportsMaterializedCte(dialect) ? " AS MATERIALIZED (" : " AS (");
 	return s.str();
 }
@@ -348,13 +349,18 @@ void RenameParts(SelectParts &p, const unordered_map<string, string> &m) {
 	p.offset = SubstituteColumnTokens(p.offset, m);
 }
 
+struct CteRead {
+	string name;
+	bool is_source = false;
+};
+
 struct PreparedCte {
 	CteNode *node;
 	bool has_select_parts;
 	bool materialized;
 	SelectParts select_parts;
 	string body;
-	vector<string> dependencies;
+	vector<CteRead> reads;
 };
 
 string BuildReuseSignature(const CteNode &node, SelectParts parts, SqlDialect dialect) {
@@ -370,62 +376,23 @@ string BuildReuseSignature(const CteNode &node, const string &body) {
 	return std::to_string(node.cte_column_list.size()) + "\n" + body;
 }
 
-template <class CALLBACK>
-void VisitIdentifierTokens(const string &sql, CALLBACK &&callback) {
-	for (idx_t i = 0; i < sql.size();) {
-		if (sql[i] == '\'' || sql[i] == '"') {
-			const char quote = sql[i++];
-			while (i < sql.size()) {
-				if (sql[i++] != quote) {
-					continue;
-				}
-				if (i < sql.size() && sql[i] == quote) {
-					i++;
-					continue;
-				}
-				break;
+vector<CteRead> CollectCteReads(const PreparedCte &entry, SqlDialect dialect) {
+	vector<CteRead> reads;
+	if (entry.has_select_parts) {
+		VisitSelectSources(entry.select_parts, [&](const SelectSource &source) {
+			if (source.is_cte) {
+				reads.push_back({source.sql, true});
 			}
-			continue;
+		});
+		for (const auto &name : entry.select_parts.additional_cte_reads) {
+			reads.push_back({name});
 		}
-		const auto c = static_cast<unsigned char>(sql[i]);
-		if (!std::isalpha(c) && sql[i] != '_') {
-			i++;
-			continue;
+	} else {
+		for (auto &name : entry.node->CteReads(dialect)) {
+			reads.push_back({std::move(name)});
 		}
-		const idx_t start = i++;
-		while (i < sql.size()) {
-			const auto next = static_cast<unsigned char>(sql[i]);
-			if (!std::isalnum(next) && sql[i] != '_') {
-				break;
-			}
-			i++;
-		}
-		callback(sql.substr(start, i - start));
 	}
-}
-
-vector<string> CollectCteDependencies(const string &sql, const unordered_set<string> &cte_names) {
-	vector<string> result;
-	unordered_set<string> seen;
-	VisitIdentifierTokens(sql, [&](const string &token) {
-		if (cte_names.find(token) != cte_names.end() && seen.insert(token).second) {
-			result.push_back(token);
-		}
-	});
-	return result;
-}
-
-void CountCteReferences(const string &sql, const unordered_set<string> &cte_names,
-                        unordered_map<string, idx_t> &references) {
-	VisitIdentifierTokens(sql, [&](const string &token) {
-		if (cte_names.find(token) != cte_names.end()) {
-			references[token]++;
-		}
-	});
-}
-
-string PreparedCteBody(const PreparedCte &entry, SqlDialect dialect) {
-	return entry.has_select_parts ? RenderSelectPretty(entry.select_parts, {}, 0, dialect) : entry.body;
+	return reads;
 }
 
 template <class RENDER_BRANCH>
@@ -524,15 +491,20 @@ public:
 			const auto &entry = prepared[i];
 			const idx_t body = Body(i);
 			auto owner = owners[i];
-			if (owner == DConstants::INVALID_INDEX || !scopes[owner].local ||
-			    scopes[owner].depth >= MAX_INLINE_CTE_DEPTH) {
+			if (owner == DConstants::INVALID_INDEX) {
 				owner = 0;
 			}
-			owners[i] = owner;
+			while (owner != 0 && scopes[owner].depth >= MAX_INLINE_CTE_DEPTH) {
+				owner = scopes[owner].parent;
+			}
+			if (!scopes[owner].local) {
+				owner = 0;
+			}
 			scopes[body] = {owner, scopes[owner].depth + 1, owner != 0 || OpensQueryScope(entry), {}};
 			auto reads = read_counts.find(entry.node->cte_name);
-			inlined[i] = owner != 0 && can_inline && source_use[i] && entry.has_select_parts && !entry.materialized &&
-			             reads != read_counts.end() && reads->second == 1;
+			inlined[i] = owner != 0 && owner == owners[i] && can_inline && source_use[i] && entry.has_select_parts &&
+			             !entry.materialized && reads != read_counts.end() && reads->second == 1;
+			owners[i] = owner;
 			if (!inlined[i]) {
 				scopes[owner].definitions.push_back(i);
 			}
@@ -544,22 +516,9 @@ public:
 					scopes.push_back({body, scopes[body].depth + 1, true, {}});
 					AddUse(branch.cte_name, branch_scope, true);
 				}
-			} else if (auto *keys = dynamic_cast<const DelimGetNode *>(entry.node)) {
-				AddUse(keys->SourceCteName(), body);
 			} else {
-				vector<string> sources;
-				if (entry.has_select_parts) {
-					VisitSelectSources(entry.select_parts, [&](const SelectSource &source) {
-						if (source.is_cte) {
-							sources.push_back(source.sql);
-							AddUse(source.sql, body, true);
-						}
-					});
-				}
-				for (const auto &dependency : entry.dependencies) {
-					if (std::find(sources.begin(), sources.end(), dependency) == sources.end()) {
-						AddUse(dependency, body);
-					}
+				for (const auto &read : entry.reads) {
+					AddUse(read.name, body, read.is_source);
 				}
 			}
 		}
@@ -593,15 +552,15 @@ public:
 		scopes[0].definitions.pop_back();
 	}
 
-	void CheckDepth(const vector<PreparedCte> &prepared) const {
+	void CheckDepth(const vector<PreparedCte> &prepared, idx_t enclosing_ctes) const {
 		// DuckDB binds a WITH scope as nested plan nodes, including independent siblings.
 		// It also binds referenced definitions lazily, so narrow scopes can still form a long chain.
 		// Calibrated against a 1 MiB stack with independent definitions and linear CTE dependencies.
 		constexpr idx_t MAX_WITH_PATH_CTES = 640;
 		constexpr idx_t MAX_CTE_CHAIN = 160;
-		if (prepared.size() > MAX_WITH_PATH_CTES) {
+		if (prepared.size() + enclosing_ctes > MAX_WITH_PATH_CTES) {
 			for (idx_t scope = 0; scope < scopes.size(); scope++) {
-				idx_t path_ctes = scopes[scope].definitions.size();
+				idx_t path_ctes = scopes[scope].definitions.size() + enclosing_ctes;
 				for (idx_t parent = scope; parent != 0;) {
 					parent = scopes[parent].parent;
 					path_ctes += scopes[parent].definitions.size();
@@ -611,18 +570,18 @@ public:
 				}
 			}
 		}
-		if (prepared.size() > MAX_CTE_CHAIN) {
+		if (prepared.size() + enclosing_ctes > MAX_CTE_CHAIN) {
 			unordered_map<string, idx_t> depths;
 			for (const auto &entry : prepared) {
 				idx_t depth = 1;
-				for (const auto &name : entry.dependencies) {
-					auto dependency = depths.find(name);
+				for (const auto &read : entry.reads) {
+					auto dependency = depths.find(read.name);
 					if (dependency != depths.end()) {
 						depth = std::max(depth, dependency->second + 1);
 					}
 				}
-				if (depth > MAX_CTE_CHAIN) {
-					ThrowSqlDepth("CTE dependency", depth, MAX_CTE_CHAIN);
+				if (depth + enclosing_ctes > MAX_CTE_CHAIN) {
+					ThrowSqlDepth("CTE dependency", depth + enclosing_ctes, MAX_CTE_CHAIN);
 				}
 				depths.emplace(entry.node->cte_name, depth);
 			}
@@ -712,7 +671,7 @@ public:
 			const auto i = definitions[n];
 			const auto &entry = prepared[i];
 			const auto cols = RenamedColumns(*entry.node, rename);
-			out << pad << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect) << "\n";
+			out << pad << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect, indent) << "\n";
 			// Feldera validates projection names before applying positional CTE aliases.
 			const bool name_outputs = dialect == SqlDialect::FELDERA && dynamic_cast<ProjectNode *>(entry.node);
 			out << Body(i, indent + INDENT_WIDTH, name_outputs ? cols : vector<string>());
@@ -725,26 +684,32 @@ public:
 	}
 };
 
-void CheckSqlNesting(const string &sql) {
+} // namespace
+
+void CheckLptsSqlNesting(const string &sql) {
 	// Opaque SQL fragments (e.g. recursive steps and scalar expressions) can contain
 	// nesting that is invisible in the relation graph.
 	constexpr idx_t MAX_SQL_NESTING = 192;
-	idx_t depth = 0;
+	idx_t paren_depth = 0;
+	idx_t case_depth = 0;
 	for (idx_t i = 0; i < sql.size(); i++) {
 		idx_t end;
 		if (TryReadSkippableSqlSpan(sql, i, end)) {
 			i = end - 1;
 		} else if (sql[i] == '(') {
-			if (++depth > MAX_SQL_NESTING) {
-				ThrowSqlDepth("SQL nesting", depth, MAX_SQL_NESTING);
-			}
-		} else if (sql[i] == ')' && depth > 0) {
-			depth--;
+			paren_depth++;
+		} else if (sql[i] == ')' && paren_depth > 0) {
+			paren_depth--;
+		} else if ((sql[i] == 'C' || sql[i] == 'c') && MatchesKeywordAt(sql, i, "case")) {
+			case_depth++;
+		} else if (case_depth && (sql[i] == 'E' || sql[i] == 'e') && MatchesKeywordAt(sql, i, "end")) {
+			case_depth--;
+		}
+		if (paren_depth + case_depth > MAX_SQL_NESTING) {
+			ThrowSqlDepth("SQL nesting", paren_depth + case_depth, MAX_SQL_NESTING);
 		}
 	}
 }
-
-} // namespace
 
 //------------------------------------------------------------------------------
 // ToQuery() implementations for each IR node type.
@@ -839,6 +804,16 @@ bool CteNode::SelectListAndTail(SqlDialect dialect, vector<string> &items, strin
 	return true;
 }
 
+vector<string> GetNode::CteReads(SqlDialect dialect) const {
+	if (is_cte_ref) {
+		return {table_name};
+	}
+	if (catalog.empty() && !snapshot && !input_cte_name.empty()) {
+		return {input_cte_name};
+	}
+	return {};
+}
+
 string GetNode::ToQuery(SqlDialect dialect) {
 	std::ostringstream get_str;
 	get_str << "SELECT ";
@@ -911,6 +886,7 @@ bool GetNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	out.from.sql = catalog.empty() ? (snapshot ? DialectQuoteIdent(table_name, dialect) : table_name)
 	                               : DialectQualifiedTableName(catalog, schema_path, table_name, dialect);
 	out.from.sql += RenderSnapshotSuffix(snapshot.get(), dialect);
+	out.from.is_cte = is_cte_ref;
 	out.where_conds = table_filters; // already complete conditions; the renderer wraps each in parens
 	return true;
 }
@@ -989,6 +965,22 @@ string JoinNode::SparkBroadcastHint(SqlDialect dialect) const {
 	return "/*+ " + VecToSeparatedList(hints) + " */ ";
 }
 
+bool JoinNode::UsesNativeMark(SqlDialect dialect) const {
+	return dialect == SqlDialect::DUCKDB && !mark_expression.empty() && native_mark_syntax_supported;
+}
+
+bool JoinNode::UsesDisjunctiveMembership() const {
+	return mark_membership_comparisons.size() > 1 && !mark_join_has_equality;
+}
+
+vector<string> JoinNode::CteReads(SqlDialect dialect) const {
+	if (!mark_expression.empty() && !UsesNativeMark(dialect) &&
+	    (UsesDisjunctiveMembership() || !mark_membership_conditions.empty())) {
+		return {left_cte_name, right_cte_name, right_cte_name};
+	}
+	return {left_cte_name, right_cte_name};
+}
+
 string JoinNode::ToQuery(SqlDialect dialect) {
 	if (is_asof) {
 		RequireDuckDBDialect(dialect, "JoinNode", "ASOF JOIN");
@@ -1001,7 +993,7 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 	// result from EXISTS/NULL tests: the reconstruction cannot observe nested NULLs in STRUCT/LIST comparison
 	// values and therefore changes DuckDB's native comparison semantics. Other dialects keep the portable
 	// lowering below because they do not have DuckDB's JOIN BY (TYPE MARK) syntax.
-	if (dialect == SqlDialect::DUCKDB && !mark_expression.empty() && native_mark_syntax_supported) {
+	if (UsesNativeMark(dialect)) {
 		vector<string> select_cols = select_expressions.empty() ? cte_column_list : select_expressions;
 		if (select_cols.empty()) {
 			throw InternalException("LPTS: MARK join has no output columns");
@@ -1020,7 +1012,7 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 	// row `!=` of `x != ANY(...)` / `= ALL(...)`, where per-row OR distributes over the existential).
 	// NULL semantics mirror PhysicalJoin::ConstructMarkJoinResult: a NULL in any LHS key → NULL (this
 	// overrides a match); else found → TRUE; else a NULL in any RHS key → NULL; else FALSE.
-	if (!mark_expression.empty() && mark_membership_comparisons.size() > 1 && !mark_join_has_equality) {
+	if (!mark_expression.empty() && UsesDisjunctiveMembership()) {
 		auto or_list = [](const vector<string> &items) {
 			string out;
 			for (size_t i = 0; i < items.size(); i++) {
@@ -1171,6 +1163,10 @@ bool JoinNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	return true;
 }
 
+vector<string> PositionalJoinNode::CteReads(SqlDialect dialect) const {
+	return {left_cte_name, right_cte_name};
+}
+
 string PositionalJoinNode::ToQuery(SqlDialect dialect) {
 	RequireDuckDBDialect(dialect, "PositionalJoinNode", "POSITIONAL JOIN");
 	std::ostringstream join_str;
@@ -1183,6 +1179,7 @@ bool SampleNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	(void)dialect;
 	out.select_exprs = cte_column_list;
 	out.from.sql = child_cte_name + " USING SAMPLE " + sample_clause;
+	out.additional_cte_reads.push_back(child_cte_name);
 	return true;
 }
 
@@ -1207,10 +1204,23 @@ SelectParts UnionNode::Branch::BuildSelectParts(idx_t arity) const {
 	return parts;
 }
 
+vector<string> UnionNode::CteReads(SqlDialect dialect) const {
+	vector<string> reads;
+	reads.reserve(branches.size());
+	for (const auto &branch : branches) {
+		reads.push_back(branch.cte_name);
+	}
+	return reads;
+}
+
 string UnionNode::ToQuery(SqlDialect dialect) {
 	return RenderUnion(*this, 0, [](const SelectParts &parts, idx_t) {
 		return "SELECT " + VecToSeparatedList(parts.select_exprs) + " FROM " + parts.from.sql;
 	});
+}
+
+vector<string> ExceptNode::CteReads(SqlDialect dialect) const {
+	return {left_cte_name, right_cte_name};
 }
 
 string ExceptNode::ToQuery(SqlDialect dialect) {
@@ -1225,6 +1235,10 @@ string ExceptNode::ToQuery(SqlDialect dialect) {
 	except_str << "SELECT * FROM ";
 	except_str << right_cte_name;
 	return except_str.str();
+}
+
+vector<string> CteSetOperationNode::CteReads(SqlDialect dialect) const {
+	return {left_cte_name, right_cte_name};
 }
 
 string CteSetOperationNode::ToQuery(SqlDialect dialect) {
@@ -1275,6 +1289,9 @@ bool LimitNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 	out.select_exprs = cte_column_list;
 	out.from = {child_cte_name, true};
 	if (!limit_str.empty()) {
+		if (limit_needs_child_scalar) {
+			out.additional_cte_reads.push_back(child_cte_name);
+		}
 		out.limit =
 		    limit_needs_child_scalar ? ("(SELECT first(" + limit_str + ") FROM " + child_cte_name + ")") : limit_str;
 		if (is_percentage) {
@@ -1282,6 +1299,9 @@ bool LimitNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
 		}
 	}
 	if (!offset_str.empty()) {
+		if (offset_needs_child_scalar) {
+			out.additional_cte_reads.push_back(child_cte_name);
+		}
 		out.offset =
 		    offset_needs_child_scalar ? ("(SELECT first(" + offset_str + ") FROM " + child_cte_name + ")") : offset_str;
 	}
@@ -1331,6 +1351,10 @@ bool DistinctNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const 
 	return true;
 }
 
+vector<string> DistinctNode::CteReads(SqlDialect dialect) const {
+	return {child_cte_name};
+}
+
 string DistinctNode::ToQuery(SqlDialect dialect) {
 	if (is_distinct_on && !distinct_on_targets.empty()) {
 		return BuildDistinctOnQuery(cte_column_list, distinct_on_targets, distinct_on_orders, child_cte_name);
@@ -1340,6 +1364,10 @@ string DistinctNode::ToQuery(SqlDialect dialect) {
 	bool distinct;
 	SelectListAndTail(dialect, items, tail, distinct);
 	return "SELECT DISTINCT " + VecToSeparatedList(items) + tail;
+}
+
+vector<string> DelimGetNode::CteReads(SqlDialect dialect) const {
+	return {source_cte_name};
 }
 
 string DelimGetNode::ToQuery(SqlDialect dialect) {
@@ -1380,6 +1408,12 @@ string MergedSelectNode::ToQuery(SqlDialect dialect) {
 	return "SELECT " + VecToSeparatedList(aliased) + tail;
 }
 
+vector<string> RecursiveCteNode::CteReads(SqlDialect dialect) const {
+	auto reads = recursive_reads;
+	reads.push_back(anchor_cte_name);
+	return reads;
+}
+
 string RecursiveCteNode::ToQuery(SqlDialect dialect) {
 	string union_kw = union_all ? "\nUNION ALL\n" : "\nUNION\n";
 	return "SELECT " + VecToSeparatedList(anchor_cols) + " FROM " + anchor_cte_name + union_kw + "(" +
@@ -1388,7 +1422,8 @@ string RecursiveCteNode::ToQuery(SqlDialect dialect) {
 
 /// Serialize the entire CTE list into a SQL string.
 /// Output format: WITH cte_0(...) AS (...), cte_1(...) AS (...), ... SELECT ...;
-string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout) {
+string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout,
+                        idx_t enclosing_ctes) {
 	// Override final column aliases if output_names are provided
 	if (!output_names.empty()) {
 		auto *fr = dynamic_cast<FinalReadNode *>(final_node.get());
@@ -1411,7 +1446,6 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	prepared.reserve(nodes.size());
 	unordered_map<string, idx_t> signature_to_prepared;
 	unordered_map<string, string> canonical_replacements;
-	unordered_set<string> known_cte_names;
 	unordered_set<string> reused_ctes;
 	const bool deduplicate = dialect == SqlDialect::DUCKDB && plan_is_repeatable && !has_recursive_cte;
 	for (auto &node : nodes) {
@@ -1453,18 +1487,16 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 				alias_parts.select_exprs = representative.cte_column_list;
 				alias_parts.from = {representative.cte_name, true};
 				PreparedCte alias {
-				    node.get(), true, false, std::move(alias_parts), string(), {representative.cte_name}};
+				    node.get(), true, false, std::move(alias_parts), string(), {{representative.cte_name, true}}};
 				prepared.push_back(std::move(alias));
-				known_cte_names.insert(node->cte_name);
 				continue;
 			}
 			signature_to_prepared.emplace(signature, prepared.size());
 		}
 
 		PreparedCte entry {node.get(), has_select_parts, node->materialized, std::move(parts), std::move(body), {}};
-		entry.dependencies = CollectCteDependencies(PreparedCteBody(entry, dialect), known_cte_names);
+		entry.reads = CollectCteReads(entry, dialect);
 		prepared.push_back(std::move(entry));
-		known_cte_names.insert(node->cte_name);
 
 		// A retained CTE gives these names a new positional definition. References after this boundary belong to that
 		// output, not to an earlier duplicate producer that happened to use the same generated column identity.
@@ -1479,15 +1511,11 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	string final_reference_sql;
 	if (fr) {
 		final_child_name = fr->ChildCteName();
-		final_child_columns.reserve(fr->ChildCteColumnList().size());
-		SelectParts final_parts;
-		for (const auto &column : fr->ChildCteColumnList()) {
-			final_child_columns.push_back(column);
-			final_parts.select_exprs.push_back(column);
-		}
-		final_parts.from = {final_child_name, true};
-		final_reference_sql = RenderSelectPretty(final_parts, fr->final_column_list, 0, dialect);
+		final_child_columns = fr->ChildCteColumnList();
 	} else {
+		if (auto *insert = dynamic_cast<const InsertNode *>(final_node.get())) {
+			final_child_name = insert->ChildCteName();
+		}
 		final_reference_sql = final_node->ToQuery(dialect);
 	}
 
@@ -1495,16 +1523,15 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		// A larger reused parent can make alias CTEs from an earlier, smaller match unreachable. Keep only nodes
 		// reachable from the final statement so nested matches do not leave dead SQL or redundant materialization
 		// boundaries.
-		const auto final_dependencies = CollectCteDependencies(final_reference_sql, known_cte_names);
-		unordered_set<string> required(final_dependencies.begin(), final_dependencies.end());
+		unordered_set<string> required {final_child_name};
 		vector<bool> live(prepared.size(), false);
 		for (idx_t i = prepared.size(); i-- > 0;) {
 			if (required.find(prepared[i].node->cte_name) == required.end()) {
 				continue;
 			}
 			live[i] = true;
-			for (const auto &dependency : prepared[i].dependencies) {
-				required.insert(dependency);
+			for (const auto &read : prepared[i].reads) {
+				required.insert(read.name);
 			}
 		}
 		vector<PreparedCte> reachable;
@@ -1526,14 +1553,10 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	                           std::any_of(prepared.begin(), prepared.end(), OpensQueryScope);
 	unordered_map<string, idx_t> reference_counts;
 	if (!reused_ctes.empty() || check_inline_depth || scope_queries) {
-		CountCteReferences(final_reference_sql, known_cte_names, reference_counts);
+		reference_counts[final_child_name]++;
 		for (const auto &consumer : prepared) {
-			if (scope_queries && consumer.has_select_parts && consumer.select_parts.join) {
-				// Column qualifiers in a join do not read either input a second time.
-				VisitSelectSources(consumer.select_parts,
-				                   [&](const SelectSource &source) { reference_counts[source.sql]++; });
-			} else {
-				CountCteReferences(PreparedCteBody(consumer, dialect), known_cte_names, reference_counts);
+			for (const auto &read : consumer.reads) {
+				reference_counts[read.name]++;
 			}
 		}
 		for (auto &entry : prepared) {
@@ -1552,8 +1575,8 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		unordered_map<string, idx_t> inline_depth;
 		for (auto &entry : prepared) {
 			idx_t depth = 1;
-			for (const auto &dependency : entry.dependencies) {
-				auto predecessor = inline_depth.find(dependency);
+			for (const auto &read : entry.reads) {
+				auto predecessor = inline_depth.find(read.name);
 				if (predecessor != inline_depth.end()) {
 					depth = std::max(depth, predecessor->second + 1);
 				}
@@ -1584,8 +1607,9 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 	const bool check_depth = layout == CteLayout::SCOPED && dialect == SqlDialect::DUCKDB;
+	const bool wrap_recursive_result = has_recursive_cte && dialect == SqlDialect::DUCKDB && fr;
 	if (check_depth) {
-		scopes.CheckDepth(prepared);
+		scopes.CheckDepth(prepared, enclosing_ctes + wrap_recursive_result);
 	}
 	const size_t emit_count = inline_last ? prepared.size() - 1 : prepared.size();
 
@@ -1651,14 +1675,14 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 
 	// Drop any "x AS x" that the de-prefixing (or pass-through naming) produced.
 	string sql = SwallowSelfAlias(out.str());
-	if (has_recursive_cte && dialect == SqlDialect::DUCKDB && fr) {
+	if (wrap_recursive_result) {
 		// A materialization boundary around the result keeps DuckDB 2.0's recursive
 		// pipeline state intact without eagerly evaluating an unneeded recursive branch.
 		sql.pop_back(); // terminal semicolon
 		sql = "WITH __lpts_result AS MATERIALIZED (\n" + sql + "\n) SELECT * FROM __lpts_result;";
 	}
 	if (check_depth) {
-		CheckSqlNesting(sql);
+		CheckLptsSqlNesting(sql);
 	}
 	return sql;
 }

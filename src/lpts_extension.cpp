@@ -854,7 +854,7 @@ static void LptsExplainSqlOptimize(OptimizerExtensionInput &input, unique_ptr<Lo
 	auto inner_plan = PlanQuery(input.context, inner);
 	SqlDialect dialect = ReadDialect(input.context);
 	auto ast = LogicalPlanToAst(input.context, inner_plan, dialect);
-	auto cte_list = AstToCteList(*ast, dialect);
+	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
 	string sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
 	vector<LogicalType> types {LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -1498,8 +1498,9 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		rewrite_stage = CheckRewriteStage::LPTS_TRANSLATION;
 		auto ast = LogicalPlanToAst(input.context, orig_for_lpts, dialect);
 		has_recursive_cte = has_recursive_cte || (dialect == SqlDialect::DUCKDB && AstHasRecursiveCte(*ast));
-		auto cte_list = AstToCteList(*ast, dialect);
-		rewritten_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
+		auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
+		rewritten_sql =
+		    cte_list->ToQuery(true, {}, CteLayout::SCOPED, has_recursive_cte ? RECURSIVE_CHECK_CTE_COUNT : 0);
 		rewrite_stage = CheckRewriteStage::REWRITTEN_REPLAN;
 		// Compare two normally optimized executions. Translation still uses the
 		// reusable, data-independent plan above.
@@ -1518,6 +1519,7 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 			original_parser.ParseQuery(query);
 			string check_sql = BuildRecursiveCheckQuery(original_parser.statements[0]->ToString(),
 			                                            std::move(rewritten_sql), LPTS_CHECK_VERDICT_FUNCTION);
+			CheckLptsSqlNesting(check_sql);
 			plan = PlanQuery(input.context, check_sql, /*native_optimizer=*/true);
 			return;
 		}

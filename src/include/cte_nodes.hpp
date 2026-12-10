@@ -65,12 +65,13 @@ struct SelectParts {
 	vector<string> select_exprs; ///< Raw SELECT expressions (no "AS"), aligned with cte_column_list.
 	SelectSource from;           ///< Left source when a join is present.
 	std::optional<SelectJoin> join;
-	vector<string> where_conds;  ///< Raw WHERE conditions (parens added by the renderer).
-	string group_by;             ///< GROUP BY body, or empty.
-	vector<string> having_conds; ///< Raw HAVING conditions (parens added by the renderer).
-	vector<string> order_items;  ///< ORDER BY items, or empty.
-	string limit;                ///< Rendered LIMIT expression, or empty.
-	string offset;               ///< Rendered OFFSET expression, or empty.
+	vector<string> additional_cte_reads; ///< Reads embedded in a source or scalar subquery.
+	vector<string> where_conds;          ///< Raw WHERE conditions (parens added by the renderer).
+	string group_by;                     ///< GROUP BY body, or empty.
+	vector<string> having_conds;         ///< Raw HAVING conditions (parens added by the renderer).
+	vector<string> order_items;          ///< ORDER BY items, or empty.
+	string limit;                        ///< Rendered LIMIT expression, or empty.
+	string offset;                       ///< Rendered OFFSET expression, or empty.
 };
 
 /// Base node for all nodes in the CTE list. Virtual class.
@@ -130,6 +131,9 @@ class InsertNode : public RootNode {
 
 public:
 	~InsertNode() override = default;
+	const string &ChildCteName() const {
+		return child_cte_name;
+	}
 	// Constructor.
 	InsertNode(const size_t index, string _target_table, string _child_cte_name,
 	           const OnConflictAction conflict_action_type)
@@ -176,6 +180,10 @@ public:
 		(void)out;
 		return false;
 	}
+	/// Relation reads embedded in SQL that cannot be represented as typed SELECT sources.
+	virtual vector<string> CteReads(SqlDialect) const {
+		return {};
+	}
 
 	/// Single-line "SELECT-list items + tail" view, derived from BuildSelectParts (tail begins with
 	/// " FROM ..."). Returns false when BuildSelectParts does. `items` aligns with cte_column_list.
@@ -202,6 +210,7 @@ class GetNode : public CteNode {
 	vector<string> column_names;
 	string input_cte_name;
 	idx_t table_function_output_count;
+	bool is_cte_ref = false;
 
 public:
 	/// `_tf(...)` alias list in the table function's output order (empty = use projected column order).
@@ -212,6 +221,11 @@ public:
 	vector<bool> column_is_expression;
 	~GetNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
+	vector<string> CteReads(SqlDialect dialect) const override;
+	GetNode(size_t index, vector<string> cte_column_names, string source_cte, vector<string> column_names)
+	    : GetNode(index, std::move(cte_column_names), "", {}, std::move(source_cte), 0, {}, std::move(column_names)) {
+		is_cte_ref = true;
+	}
 	// Constructor.
 	explicit GetNode(const size_t index, vector<string> cte_column_names, string _catalog, vector<string> _schema_path,
 	                 string _table_name, const size_t _table_index, vector<string> _table_filters,
@@ -313,6 +327,7 @@ public:
 	}
 	~JoinNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 	// Constructor.
 	JoinNode(const size_t index, vector<string> cte_column_names, string _left_cte_name, string _right_cte_name,
 	         JoinType _join_type, vector<string> _join_conditions, string _mark_expression = "", bool _is_asof = false,
@@ -330,6 +345,8 @@ private:
 	/// Spark "/*+ BROADCAST(...) */ " prefix for the enclosing SELECT, or "" when not applicable.
 	/// Emitted only for the SPARK dialect on openivm-delta join build sides (broadcast_left/right).
 	string SparkBroadcastHint(SqlDialect dialect) const;
+	bool UsesNativeMark(SqlDialect dialect) const;
+	bool UsesDisjunctiveMembership() const;
 
 	bool broadcast_left;
 	bool broadcast_right;
@@ -346,6 +363,7 @@ public:
 	      left_cte_name(std::move(_left_cte_name)), right_cte_name(std::move(_right_cte_name)) {
 	}
 	string ToQuery(SqlDialect dialect) override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 };
 
 class SampleNode : public CteNode {
@@ -388,6 +406,7 @@ public:
 		return is_union_all;
 	}
 	string ToQuery(SqlDialect dialect) override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 };
 
 class ExceptNode : public CteNode {
@@ -406,6 +425,7 @@ public:
 	}
 	// Functions.
 	string ToQuery(SqlDialect dialect) override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 };
 
 class CteSetOperationNode : public CteNode {
@@ -429,6 +449,7 @@ public:
 	      is_all(all) {
 	}
 	string ToQuery(SqlDialect dialect) override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 };
 
 /// ORDER BY node — wraps the child CTE with an ORDER BY clause.
@@ -498,6 +519,7 @@ public:
 
 	~DistinctNode() override = default;
 	bool BuildSelectParts(SqlDialect dialect, SelectParts &out) const override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 	DistinctNode(const size_t index, vector<string> cte_column_names, string _child_cte_name)
 	    : CteNode(index, "t" + std::to_string(index) + "_distinct", std::move(cte_column_names)),
 	      child_cte_name(std::move(_child_cte_name)) {
@@ -514,9 +536,7 @@ class DelimGetNode : public CteNode {
 
 public:
 	~DelimGetNode() override = default;
-	const string &SourceCteName() const {
-		return source_cte_name;
-	}
+	vector<string> CteReads(SqlDialect dialect) const override;
 	DelimGetNode(const size_t index, vector<string> cte_column_names, string _source_cte_name,
 	             vector<string> _source_cols)
 	    : CteNode(index, "t" + std::to_string(index) + "_scan", std::move(cte_column_names)),
@@ -533,17 +553,21 @@ class RecursiveCteNode : public CteNode {
 	string anchor_cte_name;     ///< The flat CTE that holds the anchor result.
 	vector<string> anchor_cols; ///< LPTS column names to SELECT from the anchor CTE.
 	string recursive_step_sql;  ///< Inline SQL for the recursive step.
+	vector<string> recursive_reads;
 	bool union_all;
 
 public:
 	~RecursiveCteNode() override = default;
 	RecursiveCteNode(const size_t index, vector<string> stripped_cols, string _anchor_cte_name,
-	                 vector<string> _anchor_cols, string _recursive_step_sql, bool _union_all)
+	                 vector<string> _anchor_cols, string _recursive_step_sql, vector<string> _recursive_reads,
+	                 bool _union_all)
 	    : CteNode(index, "t" + std::to_string(index) + "_recursive_cte", std::move(stripped_cols)),
 	      anchor_cte_name(std::move(_anchor_cte_name)), anchor_cols(std::move(_anchor_cols)),
-	      recursive_step_sql(std::move(_recursive_step_sql)), union_all(_union_all) {
+	      recursive_step_sql(std::move(_recursive_step_sql)), recursive_reads(std::move(_recursive_reads)),
+	      union_all(_union_all) {
 	}
 	string ToQuery(SqlDialect dialect) override;
+	vector<string> CteReads(SqlDialect dialect) const override;
 };
 
 /// Merged pipeline block — a single flat SELECT that fuses a chain of single-child
@@ -587,6 +611,9 @@ public:
 
 enum class CteLayout : uint8_t { FLAT, SCOPED };
 
+/// Verify the nesting of the complete DuckDB statement before replanning it.
+void CheckLptsSqlNesting(const string &sql);
+
 /// The complete CTE list: an ordered list of CTE nodes + one final (root) node.
 /// Calling ToQuery() serializes the whole thing into a single SQL string.
 class CteList {
@@ -610,7 +637,8 @@ public:
 	/// If `output_names` is provided, use them for the final SELECT column aliases
 	/// (overriding the default CTE-derived names).
 	/// SCOPED places DuckDB blocks inside UNION ALL and decorrelated subquery scopes.
-	string ToQuery(bool use_newlines, const vector<string> &output_names = {}, CteLayout layout = CteLayout::FLAT);
+	string ToQuery(bool use_newlines, const vector<string> &output_names = {}, CteLayout layout = CteLayout::FLAT,
+	               idx_t enclosing_ctes = 0);
 };
 
 } // namespace duckdb

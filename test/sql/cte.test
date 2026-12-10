@@ -171,12 +171,17 @@ SELECT MIN(x) FROM c39;
 40
 
 # The generated list can be narrow enough while its lazy-binding dependency chain is too deep.
+# Use several operators per input CTE so the input query binds on a small stack.
+statement ok
+SET lpts_merge_pipeline = false;
+
 statement ok
 SET VARIABLE deep_cte_chain = (
     SELECT 'WITH c0 AS (SELECT id AS x FROM t), ' ||
-           string_agg('c' || i || ' AS (SELECT x + 1 AS x FROM c' || (i - 1) || ')', ', ' ORDER BY i) ||
-           ' SELECT x FROM c175'
-    FROM range(1, 176) AS r(i)
+           string_agg('c' || i || ' AS (SELECT x + 1 AS x FROM c' || (i - 1) ||
+                      ' GROUP BY x HAVING sum(x) > -1 ORDER BY x DESC LIMIT ' || (i + 10) || ')', ', ' ORDER BY i) ||
+           ' SELECT x FROM c45'
+    FROM range(1, 46) AS r(i)
 );
 
 statement error
@@ -184,9 +189,25 @@ SELECT sql FROM lpts_query(getvariable('deep_cte_chain'));
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency
 
+statement ok
+RESET lpts_merge_pipeline;
+
 # Scalar nesting in serialized expressions also contributes to stack use.
 statement error
 SELECT sql FROM lpts_query('SELECT ' || repeat('-(', 210) || 'id' || repeat(')', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+# CASE levels consume stack even without parentheses around the nested expressions.
+statement ok
+SET VARIABLE nested_case = (
+    SELECT 'SELECT ' || string_agg('CASE WHEN id = -' || i || ' THEN 0 ELSE ', '' ORDER BY i) ||
+           'id' || repeat(' END', 200) || ' FROM t'
+    FROM range(1, 201) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('nested_case'));
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
 
@@ -195,6 +216,23 @@ SELECT contains(sql, repeat('(', 210))
 FROM lpts_query('SELECT ''' || repeat('(', 210) || ''' AS literal');
 ----
 true
+
+# The recursive comparison adds nesting around SQL that fits on its own.
+statement ok
+SET VARIABLE recursive_near_limit = (
+    SELECT 'WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 3) SELECT ' ||
+           repeat('-(', 190) || 'x' || repeat(')', 190) || ' AS x FROM seq'
+);
+
+query I
+SELECT contains(sql, 'WITH RECURSIVE') FROM lpts_query(getvariable('recursive_near_limit'));
+----
+true
+
+statement error
+FROM query(getvariable('recursive_near_limit'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
 
 # A repeated NOT MATERIALIZED CTE doubles the optimized tree at each level.
 # Reuse its constant scans as well as its SELECT blocks so SQL size stays linear.

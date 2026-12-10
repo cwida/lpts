@@ -235,6 +235,25 @@ FROM lpts_query('WITH shared AS MATERIALIZED (SELECT id, name FROM users)
 ----
 1	true
 
+# A qualified base table can have the same name as a generated CTE in another arm.
+statement ok
+CREATE TABLE t0_scan AS SELECT id FROM staff;
+
+query I rowsort
+SELECT id FROM users WHERE id > 0 UNION ALL SELECT id FROM t0_scan WHERE id > 0;
+----
+1
+1
+2
+2
+3
+
+query I
+SELECT contains(sql, ') AS t0_scan (')
+FROM lpts_query('SELECT id FROM users WHERE id > 0 UNION ALL SELECT id FROM t0_scan WHERE id > 0');
+----
+true
+
 # Separate UNION inputs share a scan per arm, so those scans require an enclosing WITH scope.
 statement ok
 SET VARIABLE wide_shared_join = (

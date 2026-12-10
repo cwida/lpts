@@ -44,6 +44,19 @@ FROM lpts_query('SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS
 ----
 1	true
 
+# Both UNION arms share the same decorrelated keys. The second arm must see the shared producer.
+query IT
+SELECT a.i, EXISTS(
+    SELECT 1 FROM integers b WHERE a.i > b.i
+    UNION ALL
+    SELECT 1 FROM integers b WHERE a.i < b.i
+) AS differs FROM integers a ORDER BY a.i;
+----
+1	true
+2	true
+3	true
+NULL	false
+
 # Multi-column (row) IN with three-valued logic: no exact match, but a NULL operand makes the membership
 # comparison indeterminate → NULL (not FALSE).
 statement ok
