@@ -133,6 +133,39 @@ SELECT sql LIKE '%SELECT%contains(vals, 2)%' AS trino_list_contains FROM lpts_qu
 ----
 true
 
+# Struct fields render as `(value).field`. A bare member name after the dereference keeps its spelling through the
+# CTE column renaming, even when it collides with a column name.
+statement ok
+CREATE TABLE trino_member (ls STRUCT(t0_ls INTEGER, ls INTEGER)[], u STRUCT("X" INTEGER)[]);
+
+statement ok
+INSERT INTO trino_member VALUES ([{'t0_ls': 1, 'ls': 2}], [{'X': 3}]);
+
+query II
+SELECT member.sql LIKE '%(e).t0_ls%' AND member.sql NOT LIKE '%(e).ls%' AND member.sql NOT LIKE '%struct_extract%',
+       spelled.sql LIKE '%(e)."X"%' OR spelled.sql LIKE '%(e).X%'
+FROM lpts_query('SELECT list_transform(ls, lambda e: e.t0_ls) FROM trino_member') member,
+     lpts_query('SELECT list_transform(u, lambda e: struct_extract(e, ''x'')) FROM trino_member') spelled;
+----
+true	true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query II
+SELECT list_transform(ls, lambda e: e.t0_ls), list_transform(u, lambda e: struct_extract(e, 'x')) FROM trino_member;
+----
+[1]	[3]
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'trino';
+
 statement ok
 SET lpts_dialect = 'presto';
 

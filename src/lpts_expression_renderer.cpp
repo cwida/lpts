@@ -251,8 +251,15 @@ static bool TryGetExtractedStructField(const BoundFunctionExpression &func_expr,
 		return false;
 	}
 	if (key.type().id() == LogicalTypeId::VARCHAR) {
-		field = key.GetValue<string>();
-		return true;
+		// DuckDB resolves the key case-insensitively; the target needs the field's own spelling.
+		const auto requested = key.GetValue<string>();
+		for (auto &child : StructType::GetChildTypes(struct_type)) {
+			if (StringUtil::CIEquals(child.first.GetIdentifierName(), requested)) {
+				field = child.first.GetIdentifierName();
+				return true;
+			}
+		}
+		return false;
 	}
 	if (name == "struct_extract_at" && key.type().IsIntegral()) {
 		auto index = key.GetValue<int64_t>();

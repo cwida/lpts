@@ -253,6 +253,43 @@ SET lpts_check = false;
 statement ok
 SET lpts_dialect = 'spark';
 
+# A member name after a dereference is a struct field, not a generated column: the CTE column renaming leaves it
+# alone even when it collides with a column name (`t0_ls` vs. column `ls`). A key DuckDB matched
+# case-insensitively renders with the field's own spelling (`X` for 'x').
+statement ok
+CREATE TABLE spark_member (ls STRUCT(t0_ls INTEGER, ls INTEGER)[], u STRUCT("X" INTEGER, "y z" INTEGER)[], s STRUCT(t0_s INTEGER, "Y Z" INTEGER));
+
+statement ok
+INSERT INTO spark_member VALUES ([{'t0_ls': 1, 'ls': 2}], [{'X': 3, 'y z': 4}], {'t0_s': 5, 'Y Z': 6});
+
+query III
+SELECT member.sql LIKE '%(e).`t0_ls`%' AND member.sql NOT LIKE '%(e).`ls`%',
+       spelled.sql LIKE '%(e).`X`%' AND spelled.sql LIKE '%(e).`y z`%' AND spelled.sql NOT LIKE '%(e).`x`%',
+       pushed.sql LIKE '%(`s`).`t0_s`%' AND pushed.sql LIKE '%(`s`).`Y Z`%'
+FROM lpts_query('SELECT list_transform(ls, lambda e: e.t0_ls) FROM spark_member') member,
+     lpts_query('SELECT list_transform(u, lambda e: struct_extract(e, ''x'') + e."Y Z") FROM spark_member') spelled,
+     lpts_query('SELECT s.t0_s, s."y z" FROM spark_member') pushed;
+----
+true	true	true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query IIII
+SELECT list_transform(ls, lambda e: e.t0_ls), list_transform(u, lambda e: struct_extract(e, 'x') + e."Y Z"),
+       s.t0_s, s."y z" FROM spark_member;
+----
+[1]	[7]	5	6
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
 query I
 SELECT sql LIKE '%CAST(ts AS TIMESTAMP_LTZ)%' AS timestamp_with_time_zone
 FROM lpts_query('SELECT CAST(ts AS TIMESTAMPTZ) FROM events');

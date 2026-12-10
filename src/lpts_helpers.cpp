@@ -436,6 +436,27 @@ string SubstituteColumnTokens(const string &sql, const std::unordered_map<string
 			}
 			continue;
 		}
+		// A struct member after a dereference `(value).member` names a field, not a column: keep it verbatim,
+		// bare (Trino) or backtick-quoted (Spark, Hive). Other dialects quote it with '"', copied above.
+		const bool after_dereference = out.size() >= 2 && out[out.size() - 2] == ')' && out.back() == '.';
+		if (after_dereference && c == '`') {
+			out.push_back(c);
+			i++;
+			while (i < n) {
+				out.push_back(sql[i]);
+				if (sql[i] == '`') {
+					if (i + 1 < n && sql[i + 1] == '`') {
+						out.push_back(sql[i + 1]);
+						i += 2;
+						continue;
+					}
+					i++;
+					break;
+				}
+				i++;
+			}
+			continue;
+		}
 		// Greedily consume a maximal identifier token and try to replace it as a whole.
 		if (IsIdentifierStart(c)) {
 			const size_t start = i;
@@ -444,7 +465,7 @@ string SubstituteColumnTokens(const string &sql, const std::unordered_map<string
 				i++;
 			}
 			const string token = sql.substr(start, i - start);
-			auto it = replacements.find(token);
+			auto it = after_dereference ? replacements.end() : replacements.find(token);
 			// Do NOT rescan the inserted replacement: append it as-is (single pass, no cascade).
 			out += (it != replacements.end()) ? it->second : token;
 			continue;
