@@ -199,6 +199,60 @@ SELECT * FROM lpts_query('SELECT date_diff(''hour'', min(ts), max(ts)) FROM even
 ----
 LPTS_UNSUPPORTED_FUNCTION
 
+# Spark has no struct_extract: named struct fields render as field access, on columns, expressions and lambda
+# parameters alike, at any nesting depth.
+statement ok
+CREATE TABLE spark_nested (s STRUCT(x INTEGER, "y z" DOUBLE[]), ls STRUCT(x DOUBLE)[], arr STRUCT(x DOUBLE)[2], d DOUBLE[2]);
+
+query IIII
+SELECT col.sql LIKE '%).`x`%' AND col.sql NOT LIKE '%struct_extract%',
+       expr.sql LIKE '%(named_struct(''x'', %).`x`%' AND expr.sql NOT LIKE '%struct_extract%',
+       lam.sql LIKE '%transform(%e -> %(e).`x`%' AND lam.sql NOT LIKE '%struct_extract%',
+       deep.sql LIKE '%).`y z`%' AND deep.sql NOT LIKE '%struct_extract%'
+FROM lpts_query('SELECT s.x FROM spark_nested') col,
+     lpts_query('SELECT ({''x'': d[1]}).x FROM spark_nested') expr,
+     lpts_query('SELECT list_transform(ls, lambda e: e.x + 1) FROM spark_nested') lam,
+     lpts_query('SELECT list_transform(s."y z", lambda e: e * 2), struct_extract_at(s, 2) FROM spark_nested') deep;
+----
+true	true	true	true
+
+# Spark arrays have no fixed size, so DuckDB's implicit ARRAY -> LIST cast (for list functions over an ARRAY column)
+# is the identity there instead of an unmappable cast.
+query II
+SELECT plain.sql LIKE '%transform(%d, %' AND plain.sql NOT LIKE '%CAST(%',
+       nested.sql LIKE '%transform(%arr, e -> %(e).`x`%' AND nested.sql NOT LIKE '%CAST(%'
+FROM lpts_query('SELECT list_transform(d, lambda e: e + 1) FROM spark_nested') plain,
+     lpts_query('SELECT list_transform(arr, lambda e: e.x) FROM spark_nested') nested;
+----
+true	true
+
+# The same queries still round-trip in DuckDB, where struct_extract and the ARRAY cast stay as they are.
+statement ok
+INSERT INTO spark_nested VALUES ({'x': 1, 'y z': [0.5, NULL]}, [{'x': 2.0}, NULL], [{'x': 3.0}, {'x': -0.0}], [1.5, 2.5]);
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query IIIII
+SELECT s.x, ({'x': d[1]}).x, list_transform(ls, lambda e: e.x + 1), list_transform(s."y z", lambda e: e * 2),
+       struct_extract_at(s, 2) FROM spark_nested;
+----
+1	1.5	[3.0, NULL]	[1.0, NULL]	[0.5, NULL]
+
+query II
+SELECT list_transform(d, lambda e: e + 1), list_transform(arr, lambda e: e.x) FROM spark_nested;
+----
+[2.5, 3.5]	[3.0, -0.0]
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
 query I
 SELECT sql LIKE '%CAST(ts AS TIMESTAMP_LTZ)%' AS timestamp_with_time_zone
 FROM lpts_query('SELECT CAST(ts AS TIMESTAMPTZ) FROM events');
