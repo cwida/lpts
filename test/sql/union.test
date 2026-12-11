@@ -213,6 +213,24 @@ SELECT (SELECT count(*) FROM (FROM joined_rewritten EXCEPT ALL FROM joined_origi
 ----
 0	0
 
+# Dialect output stays flat, but the DuckDB round-trip checker still enforces the WITH budget.
+statement ok
+SET lpts_dialect = 'postgres';
+
+query I
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')) > 640
+FROM lpts_query(getvariable('joined_union'));
+----
+true
+
+statement error
+FROM query(getvariable('joined_union'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
+
+statement ok
+RESET lpts_dialect;
+
 # Both arms see the materialized input in the UNION scope.
 query IT rowsort
 WITH shared AS MATERIALIZED (SELECT id, name FROM users)

@@ -587,6 +587,7 @@ const UnionNode *GetUnionAll(const PreparedCte &entry) {
 constexpr idx_t MAX_INLINE_CTE_DEPTH = 16;
 constexpr idx_t MAX_WITH_PATH_CTES = 640;
 constexpr idx_t MAX_CTE_CHAIN = 160;
+constexpr idx_t MAX_SQL_NESTING = 192;
 
 bool OpensQueryScope(const PreparedCte &entry) {
 	auto *join = dynamic_cast<const JoinNode *>(entry.node);
@@ -855,9 +856,9 @@ public:
 	}
 };
 
-// Recursive steps contain copied SQL fragments and their own WITH clauses. Walk the parsed
-// statement to see the scopes and relation reads that DuckDB will actually bind.
-class ParsedCteDepth {
+// Walk the parsed statement before binding. Expression trees can be deep without parentheses,
+// and recursive steps can contain copied SQL fragments with their own WITH clauses.
+class ParsedQueryDepth {
 	struct Scope {
 		idx_t parent = 0;
 		idx_t parent_visible = 0;
@@ -868,6 +869,7 @@ class ParsedCteDepth {
 		idx_t visible = 0;
 		idx_t with_depth = 0;
 		optional_idx owner;
+		idx_t expression_depth = 0;
 	};
 	struct Definition {
 		optional_idx enclosing;
@@ -882,6 +884,7 @@ class ParsedCteDepth {
 	vector<Scope> scopes = vector<Scope>(1);
 	vector<Definition> definitions;
 	vector<Task> pending;
+	const bool check_cte_depth;
 
 	template <class NODE>
 	void Add(NODE *node, Context context) {
@@ -923,7 +926,11 @@ class ParsedCteDepth {
 
 	void Visit(QueryNode &node, Context context) {
 		auto &with = node.cte_map.map;
-		if (!with.empty()) {
+		if (!check_cte_depth) {
+			for (auto &definition : with) {
+				Add(definition.second->query_node.get(), context);
+			}
+		} else if (!with.empty()) {
 			context.with_depth += with.size();
 			if (context.with_depth > MAX_WITH_PATH_CTES) {
 				ThrowSqlDepth("WITH scope", context.with_depth, MAX_WITH_PATH_CTES);
@@ -937,7 +944,10 @@ class ParsedCteDepth {
 				scopes.back().definitions.emplace(definition.first, owner);
 				definitions.push_back({context.owner, recursive, {}});
 				// A definition can read preceding siblings and its own recursive working table.
-				Add(query, {context.scope, owner + recursive, context.with_depth, optional_idx(owner)});
+				auto definition_context = context;
+				definition_context.visible = owner + recursive;
+				definition_context.owner = optional_idx(owner);
+				Add(query, definition_context);
 			}
 			context.visible = definitions.size();
 		}
@@ -1005,6 +1015,9 @@ class ParsedCteDepth {
 	}
 
 	void Visit(ParsedExpression &expression, Context context) {
+		if (++context.expression_depth > MAX_SQL_NESTING) {
+			ThrowSqlDepth("expression tree", context.expression_depth, MAX_SQL_NESTING);
+		}
 		if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			Add(expression.Cast<SubqueryExpression>().Subquery()->node.get(), context);
 		}
@@ -1043,6 +1056,9 @@ class ParsedCteDepth {
 	}
 
 public:
+	explicit ParsedQueryDepth(bool check_cte_depth) : check_cte_depth(check_cte_depth) {
+	}
+
 	void Check(QueryNode &root) {
 		Add(&root, {});
 		while (!pending.empty()) {
@@ -1050,33 +1066,35 @@ public:
 			pending.pop_back();
 			std::visit([&](auto *node) { Visit(*node, task.context); }, task.node);
 		}
-		CheckDependencies();
+		if (check_cte_depth) {
+			CheckDependencies();
+		}
 	}
 };
 
 } // namespace
 
-void CheckLptsParsedCteDepth(SQLStatement &statement) {
-	if (statement.type == StatementType::INSERT_STATEMENT) {
-		ParsedCteDepth().Check(*statement.Cast<InsertStatement>().node);
-		return;
+void CheckLptsParsedQueryDepth(SQLStatement &statement, bool check_cte_depth) {
+	if (statement.type == StatementType::SELECT_STATEMENT) {
+		ParsedQueryDepth(check_cte_depth).Check(*statement.Cast<SelectStatement>().node);
+	} else if (statement.type == StatementType::INSERT_STATEMENT) {
+		ParsedQueryDepth(check_cte_depth).Check(*statement.Cast<InsertStatement>().node);
 	}
-	ParsedCteDepth().Check(*statement.Cast<SelectStatement>().node);
 }
 
 void CheckLptsSqlNesting(const string &sql) {
 	// Opaque SQL fragments (e.g. recursive steps and scalar expressions) can contain
 	// nesting that is invisible in the relation graph.
-	constexpr idx_t MAX_SQL_NESTING = 192;
-	idx_t paren_depth = 0;
+	idx_t delimiter_depth = 0;
 	idx_t case_depth = 0;
 	for (const auto &token : Parser::Tokenize(sql)) {
 		const auto i = token.start;
 		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) {
-			if (sql[i] == '(') {
-				paren_depth++;
-			} else if (sql[i] == ')' && paren_depth > 0) {
-				paren_depth--;
+			const auto delimiter = sql[i];
+			if (delimiter == '(' || delimiter == '[' || delimiter == '{') {
+				delimiter_depth++;
+			} else if (delimiter_depth > 0 && (delimiter == ')' || delimiter == ']' || delimiter == '}')) {
+				delimiter_depth--;
 			}
 		} else if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) {
 			if (MatchesKeywordAt(sql, i, "case")) {
@@ -1085,8 +1103,8 @@ void CheckLptsSqlNesting(const string &sql) {
 				case_depth--;
 			}
 		}
-		if (paren_depth + case_depth > MAX_SQL_NESTING) {
-			ThrowSqlDepth("SQL nesting", paren_depth + case_depth, MAX_SQL_NESTING);
+		if (delimiter_depth + case_depth > MAX_SQL_NESTING) {
+			ThrowSqlDepth("SQL nesting", delimiter_depth + case_depth, MAX_SQL_NESTING);
 		}
 	}
 }
@@ -2074,7 +2092,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		if (has_recursive_cte) {
 			auto parser = Parser::GetBuiltinParser();
 			parser.ParseQuery(sql);
-			CheckLptsParsedCteDepth(*parser.statements[0]);
+			CheckLptsParsedQueryDepth(*parser.statements[0], /*check_cte_depth=*/true);
 		}
 	}
 	return sql;

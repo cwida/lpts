@@ -483,9 +483,7 @@ static unique_ptr<LogicalOperator> PlanQuery(ClientContext &context, const strin
 	if (parser.statements.empty()) {
 		throw ParserException("Failed to parse query: %s", normalized);
 	}
-	if (check_cte_depth) {
-		CheckLptsParsedCteDepth(*parser.statements[0]);
-	}
+	CheckLptsParsedQueryDepth(*parser.statements[0], check_cte_depth);
 	PreserveCurrentTimestampCalls(*parser.statements[0]);
 	LptsPlanningScope planning_scope;
 	Planner planner(context);
@@ -1521,7 +1519,9 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		}
 		// Compare two normally optimized executions. Translation still uses the
 		// reusable, data-independent plan above.
-		auto rewritten = PlanQuery(input.context, rewritten_sql, /*native_optimizer=*/true);
+		// Only the DuckDB renderer has already checked the generated CTE layout and SQL nesting.
+		auto rewritten = PlanQuery(input.context, rewritten_sql, /*native_optimizer=*/true,
+		                           /*check_cte_depth=*/dialect != SqlDialect::DUCKDB);
 		rewritten->ResolveOperatorTypes();
 		if (rewritten->types.size() != col_count) {
 			throw InvalidInputException("LPTS check: rewritten query has %llu columns but the original has %llu",

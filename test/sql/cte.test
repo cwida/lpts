@@ -247,6 +247,34 @@ SELECT sql FROM lpts_query('SELECT ' || repeat('-(', 210) || 'id' || repeat(')',
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
 
+# Collection delimiters count before parsing, while delimiters in strings do not.
+statement error
+SELECT sql FROM lpts_query('SELECT ' || repeat('[', 210) || 'id' || repeat(']', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+statement error
+SELECT sql FROM lpts_query('SELECT ' || repeat('{field:', 210) || 'id' || repeat('}', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+query I
+SELECT contains(sql, repeat('[{', 210))
+FROM lpts_query('SELECT $text$' || repeat('[{', 210) || '$text$ AS literal');
+----
+true
+
+# Infix operators also create a deep expression tree without any parentheses.
+statement error
+SELECT sql FROM lpts_query('SELECT id' || repeat('+1', 260) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+query I
+SELECT length(sql) > 0 FROM lpts_query('SELECT id' || repeat('+1', 64) || ' FROM t');
+----
+true
+
 # CASE levels consume stack even without parentheses around the nested expressions.
 statement ok
 SET VARIABLE nested_case = (
