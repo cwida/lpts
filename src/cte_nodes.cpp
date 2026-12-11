@@ -91,7 +91,7 @@ static bool HasOnlyOrderModifiers(const string &item, size_t position) {
 
 /// A substituted constant projection in ORDER BY would be re-read as an ordinal (integer) or rejected
 /// as an ineffective non-integer literal. Ordering by a constant is a semantic no-op, so drop it.
-bool IsConstantOrderItem(const string &item) {
+bool IsConstantOrderItem(const string &item, SqlDialect dialect) {
 	size_t p = 0;
 	if (p < item.size() && item[p] == '-') {
 		p++;
@@ -104,18 +104,9 @@ bool IsConstantOrderItem(const string &item) {
 		return true;
 	}
 	if (!item.empty() && item[0] == '\'') {
-		p = 1;
-		while (p < item.size()) {
-			if (item[p++] != '\'') {
-				continue;
-			}
-			if (p < item.size() && item[p] == '\'') {
-				p++;
-				continue;
-			}
-			return HasOnlyOrderModifiers(item, p);
-		}
-		return false;
+		p = DialectSkipQuotedToken(item, 0, dialect);
+		const bool terminated = p > 1 && (p < item.size() || item.back() == '\'');
+		return terminated && HasOnlyOrderModifiers(item, p);
 	}
 	for (const string &literal : {"true", "false", "NULL"}) {
 		if (item.size() >= literal.size() && StringUtil::CIEquals(item.substr(0, literal.size()), literal) &&
@@ -126,11 +117,11 @@ bool IsConstantOrderItem(const string &item) {
 	return false;
 }
 
-vector<string> GuardOrdinalOrderItems(const vector<string> &items) {
+vector<string> GuardOrdinalOrderItems(const vector<string> &items, SqlDialect dialect) {
 	vector<string> out;
 	out.reserve(items.size());
 	for (const auto &it : items) {
-		if (!IsConstantOrderItem(it)) {
+		if (!IsConstantOrderItem(it, dialect)) {
 			out.push_back(it);
 		}
 	}
@@ -151,7 +142,7 @@ void AppendJoin(std::ostringstream &s, const SelectJoin &join, const string &sep
 }
 
 /// Single-line tail (" FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT/OFFSET]").
-string RenderTail(const SelectParts &p) {
+string RenderTail(const SelectParts &p, SqlDialect dialect) {
 	std::ostringstream t;
 	t << " FROM " << p.from.sql;
 	if (p.join) {
@@ -172,7 +163,7 @@ string RenderTail(const SelectParts &p) {
 			t << (i ? " AND " : "") << "(" << p.having_conds[i] << ")";
 		}
 	}
-	const vector<string> tail_order_items = GuardOrdinalOrderItems(p.order_items);
+	const vector<string> tail_order_items = GuardOrdinalOrderItems(p.order_items, dialect);
 	if (!tail_order_items.empty()) {
 		t << " ORDER BY " << VecToSeparatedList(tail_order_items);
 	}
@@ -286,7 +277,7 @@ string RenderSelectPretty(const SelectParts &p, const vector<string> &out_names,
 		s << "\n";
 		EmitClauseList(s, pos, expr_col, "HAVING", "", h, " AND ");
 	}
-	const vector<string> pretty_order_items = GuardOrdinalOrderItems(p.order_items);
+	const vector<string> pretty_order_items = GuardOrdinalOrderItems(p.order_items, dialect);
 	if (!pretty_order_items.empty()) {
 		s << "\n";
 		EmitClauseList(s, pos, expr_col, "ORDER BY", "", pretty_order_items, ", ");
@@ -357,11 +348,11 @@ void VisitSelectFragments(SelectParts &p, CALLBACK &&callback) {
 }
 
 /// Apply a column-token rename map to every SQL fragment.
-void RenameParts(SelectParts &p, const unordered_map<string, string> &m) {
+void RenameParts(SelectParts &p, const unordered_map<string, string> &m, SqlDialect dialect) {
 	if (m.empty()) {
 		return;
 	}
-	VisitSelectFragments(p, [&](string &fragment, bool) { fragment = SubstituteColumnTokens(fragment, m); });
+	VisitSelectFragments(p, [&](string &fragment, bool) { fragment = SubstituteColumnTokens(fragment, m, dialect); });
 }
 
 struct CteRead {
@@ -383,7 +374,7 @@ string BuildReuseSignature(const CteNode &node, SelectParts parts, SqlDialect di
 	for (idx_t i = 0; i < node.cte_column_list.size(); i++) {
 		output_names[node.cte_column_list[i]] = "__lpts_output_" + std::to_string(i);
 	}
-	RenameParts(parts, output_names);
+	RenameParts(parts, output_names, dialect);
 	return std::to_string(node.cte_column_list.size()) + "\n" + RenderSelectPretty(parts, {}, 0, dialect);
 }
 
@@ -769,11 +760,11 @@ public:
 	}
 };
 
-vector<string> RenamedColumns(const CteNode &node, const unordered_map<string, string> &rename) {
+vector<string> RenamedColumns(const CteNode &node, const unordered_map<string, string> &rename, SqlDialect dialect) {
 	vector<string> cols;
 	cols.reserve(node.cte_column_list.size());
 	for (const auto &col : node.cte_column_list) {
-		cols.push_back(SubstituteColumnTokens(col, rename));
+		cols.push_back(SubstituteColumnTokens(col, rename, dialect));
 	}
 	return cols;
 }
@@ -785,7 +776,7 @@ class QueryRenderer {
 	SqlDialect dialect;
 
 	string Select(SelectParts parts, idx_t indent, const vector<string> &names = {}, bool multiline = false) const {
-		RenameParts(parts, rename);
+		RenameParts(parts, rename, dialect);
 		if (scopes.Scoped()) {
 			VisitSelectSources(parts, [&](SelectSource &input) {
 				if (!input.is_cte) {
@@ -800,7 +791,7 @@ class QueryRenderer {
 				const string alias = ") AS " + node.cte_name;
 				std::ostringstream source;
 				source << "(\n" << Body(i, indent + INDENT_WIDTH) << "\n" << string(indent, ' ') << alias;
-				AppendColumnAliases(source, RenamedColumns(node, rename), indent + alias.size());
+				AppendColumnAliases(source, RenamedColumns(node, rename, dialect), indent + alias.size());
 				input = {source.str()};
 			});
 		}
@@ -829,7 +820,7 @@ class QueryRenderer {
 				return sql.str();
 			});
 		} else {
-			out << string(indent, ' ') << SubstituteColumnTokens(entry.body, rename);
+			out << string(indent, ' ') << SubstituteColumnTokens(entry.body, rename, dialect);
 		}
 		return out.str();
 	}
@@ -850,7 +841,7 @@ public:
 		for (idx_t n = 0; n < definitions.size(); n++) {
 			const auto i = definitions[n];
 			const auto &entry = prepared[i];
-			const auto cols = RenamedColumns(*entry.node, rename);
+			const auto cols = RenamedColumns(*entry.node, rename, dialect);
 			out << pad << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect, indent) << "\n";
 			// Feldera validates projection names before applying positional CTE aliases.
 			const bool name_outputs = dialect == SqlDialect::FELDERA && dynamic_cast<ProjectNode *>(entry.node);
@@ -1189,7 +1180,7 @@ bool CteNode::SelectListAndTail(SqlDialect dialect, vector<string> &items, strin
 	}
 	items = p.select_exprs;
 	distinct = p.distinct;
-	tail = RenderTail(p);
+	tail = RenderTail(p, dialect);
 	return true;
 }
 
@@ -1853,7 +1844,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 			string signature;
 			if (has_select_parts) {
 				SelectParts canonical_parts = parts;
-				RenameParts(canonical_parts, canonical_replacements);
+				RenameParts(canonical_parts, canonical_replacements, dialect);
 				signature = BuildReuseSignature(*node, std::move(canonical_parts), dialect);
 			} else {
 				// Constant scans and other nodes with bespoke SQL still have repeatable bodies.
@@ -2054,14 +2045,14 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		// Closing "SELECT <child col> AS <user name> FROM <last cte>".
 		SelectParts p;
 		for (const auto &c : final_child_columns) {
-			p.select_exprs.push_back(SubstituteColumnTokens(c, rename));
+			p.select_exprs.push_back(SubstituteColumnTokens(c, rename, dialect));
 		}
 		p.from = {final_child_name, true};
 		out << RenderSelectPretty(p, fr->final_column_list, 0, dialect);
 	} else {
 		// Non-SELECT terminal (e.g. INSERT): keep its own rendering, but put the trailing
 		// "SELECT * FROM <cte>" source on its own line so it reads consistently below the CTEs.
-		string stmt = SubstituteColumnTokens(final_reference_sql, rename);
+		string stmt = SubstituteColumnTokens(final_reference_sql, rename, dialect);
 		const auto src = stmt.find(" SELECT * FROM ");
 		if (src != string::npos) {
 			stmt.replace(src, 1, "\n");
@@ -2071,7 +2062,7 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	out << ";";
 
 	// Drop any "x AS x" that the de-prefixing (or pass-through naming) produced.
-	string sql = SwallowSelfAlias(out.str());
+	string sql = SwallowSelfAlias(out.str(), dialect);
 	if (wrap_recursive_result) {
 		// A materialization boundary around the result keeps DuckDB 2.0's recursive
 		// pipeline state intact without eagerly evaluating an unneeded recursive branch.

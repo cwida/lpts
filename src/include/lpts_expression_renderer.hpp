@@ -39,6 +39,8 @@ public:
 	                      string &result) const;
 
 	static bool ExpressionContainsColumnRef(const Expression &expr);
+	static bool IsCountStar(const string &name, idx_t argument_count);
+	static string RenderValueForDialect(const Value &value, SqlDialect dialect);
 	static string QuantileArgument(const BoundAggregateExpression &aggregate, bool force_list = false,
 	                               bool preserve_type = false);
 	// True when the quantile was bound descending (`WITHIN GROUP (ORDER BY x DESC)`, or a negative quantile
@@ -53,7 +55,7 @@ public:
 	static string FunctionNameForDialect(const BoundSimpleFunction &function, const string &name, SqlDialect dialect);
 	// For a list_aggregate/list_aggr wrapping string_agg (how array_to_string compiles), returns the
 	// trailing `, '<sep>'` argument recovered from the nested string_agg's bind data; empty otherwise.
-	static string ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr);
+	static string ListAggrStringAggSeparatorArg(const BoundFunctionExpression &func_expr, SqlDialect dialect);
 	static string GroupingSetsToClause(const vector<string> &group_names, const vector<GroupingSet> &grouping_sets);
 
 private:
