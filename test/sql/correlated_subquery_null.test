@@ -36,6 +36,27 @@ SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS NULL) AS e FROM 
 3	true
 NULL	true
 
+# Keep the keys and inner relation in the decorrelated join's scope.
+query II
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       regexp_matches(sql, '(?m)^    WITH$') AND contains(sql, 'IS NOT DISTINCT FROM')
+FROM lpts_query('SELECT i, EXISTS(SELECT i FROM integers WHERE i1.i>i OR i1.i IS NULL) AS e FROM integers i1');
+----
+1	true
+
+# Both UNION arms share the same decorrelated keys. The second arm must see the shared producer.
+query IT
+SELECT a.i, EXISTS(
+    SELECT 1 FROM integers b WHERE a.i > b.i
+    UNION ALL
+    SELECT 1 FROM integers b WHERE a.i < b.i
+) AS differs FROM integers a ORDER BY a.i;
+----
+1	true
+2	true
+3	true
+NULL	false
+
 # Multi-column (row) IN with three-valued logic: no exact match, but a NULL operand makes the membership
 # comparison indeterminate → NULL (not FALSE).
 statement ok

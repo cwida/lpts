@@ -269,17 +269,17 @@ private:
 	// if expressed as flat CTEs. Instead, the entire step is serialized as a
 	// nested subquery with all column aliases expressed inline.
 	//--------------------------------------------------------------------------
-	string AstToInlineSQL(const AstNode &ast_node) {
-		std::map<TableIndex, string> inline_delim_sources;
-		return AstToInlineSQL(ast_node, inline_delim_sources);
-	}
+	struct InlineStep {
+		std::map<TableIndex, string> delim_sources;
+		vector<string> cte_reads;
+	};
 
-	string AstToInlineSQL(const AstNode &ast_node, std::map<TableIndex, string> &inline_delim_sources) {
+	string AstToInlineSQL(const AstNode &ast_node, InlineStep &step) {
 		const string &type = ast_node.NodeType();
 		if (type == "MaterializedCte") {
 			const auto &mat = static_cast<const AstMaterializedCteNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 2);
-			const string body_sql = AstToInlineSQL(*ast_node.children[0], inline_delim_sources);
+			const string body_sql = AstToInlineSQL(*ast_node.children[0], step);
 			const auto body_columns = ast_node.children[0]->OutputColumnNames();
 			const string local_name = "__lpts_step_cte_" + std::to_string(mat.cte_table_index.index);
 			auto previous = cte_index_to_body_info.find(mat.cte_table_index);
@@ -289,7 +289,7 @@ private:
 				saved = previous->second;
 			}
 			cte_index_to_body_info[mat.cte_table_index] = {local_name, body_columns};
-			const string outer_sql = AstToInlineSQL(*ast_node.children[1], inline_delim_sources);
+			const string outer_sql = AstToInlineSQL(*ast_node.children[1], step);
 			if (had_previous) {
 				cte_index_to_body_info[mat.cte_table_index] = std::move(saved);
 			} else {
@@ -327,7 +327,7 @@ private:
 				// An in-out (lateral) table function has the delim/correlation source as its AST child:
 				// inline it as the left comma-join input (mirrors GetNode's input_cte_name handling).
 				if (!ast_node.children.empty()) {
-					sql += "(" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + "), ";
+					sql += "(" + AstToInlineSQL(*ast_node.children[0], step) + "), ";
 				}
 				sql += get.table_name;
 				if (get.table_name.find('(') != string::npos && get.table_name != "(SELECT 1)" &&
@@ -365,6 +365,7 @@ private:
 				                        (unsigned long long)cte_ref.cte_table_index.index);
 			}
 			const string &src_name = it->second.first;
+			step.cte_reads.push_back(src_name);
 			const vector<string> &src_cols = it->second.second;
 			string sql = "SELECT ";
 			for (size_t i = 0; i < src_cols.size(); i++) {
@@ -392,8 +393,7 @@ private:
 				}
 				select_list = VecToSeparatedList(pruned);
 			}
-			string sql =
-			    "SELECT " + select_list + " FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			string sql = "SELECT " + select_list + " FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (!filter.conditions.empty()) {
 				sql += " WHERE ";
 				for (size_t i = 0; i < filter.conditions.size(); i++) {
@@ -416,14 +416,14 @@ private:
 				}
 				sql += proj.expressions[i] + " AS " + proj.cte_column_names[i];
 			}
-			return sql + " FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			return sql + " FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 		}
 
 		if (type == "Join") {
 			const AstJoinNode &join = static_cast<const AstJoinNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 2);
-			string left_sql = AstToInlineSQL(*ast_node.children[0], inline_delim_sources);
-			string right_sql = AstToInlineSQL(*ast_node.children[1], inline_delim_sources);
+			string left_sql = AstToInlineSQL(*ast_node.children[0], step);
+			string right_sql = AstToInlineSQL(*ast_node.children[1], step);
 			if (join.is_asof) {
 				if (join.join_type != JoinType::INNER && join.join_type != JoinType::LEFT) {
 					throw NotImplementedException(
@@ -447,8 +447,8 @@ private:
 		if (type == "PositionalJoin") {
 			const AstPositionalJoinNode &join = static_cast<const AstPositionalJoinNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 2);
-			string left_sql = AstToInlineSQL(*ast_node.children[0], inline_delim_sources);
-			string right_sql = AstToInlineSQL(*ast_node.children[1], inline_delim_sources);
+			string left_sql = AstToInlineSQL(*ast_node.children[0], step);
+			string right_sql = AstToInlineSQL(*ast_node.children[1], step);
 			return "SELECT " + VecToSeparatedList(join.cte_column_names) + " FROM (" + left_sql +
 			       ") POSITIONAL JOIN (" + right_sql + ")";
 		}
@@ -457,30 +457,29 @@ private:
 			const AstSampleNode &sample = static_cast<const AstSampleNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 1);
 			return "SELECT " + VecToSeparatedList(sample.cte_column_names) + " FROM (" +
-			       AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ") USING SAMPLE " +
-			       sample.sample_clause;
+			       AstToInlineSQL(*ast_node.children[0], step) + ") USING SAMPLE " + sample.sample_clause;
 		}
 
 		if (type == "DelimJoin") {
 			const AstDelimJoinNode &join = static_cast<const AstDelimJoinNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 2);
-			string left_sql = AstToInlineSQL(*ast_node.children[0], inline_delim_sources);
+			string left_sql = AstToInlineSQL(*ast_node.children[0], step);
 
 			std::map<TableIndex, string> saved_sources;
 			for (const TableIndex table_index : join.delim_table_indices) {
-				auto existing = inline_delim_sources.find(table_index);
-				if (existing != inline_delim_sources.end()) {
+				auto existing = step.delim_sources.find(table_index);
+				if (existing != step.delim_sources.end()) {
 					saved_sources[table_index] = existing->second;
 				}
-				inline_delim_sources[table_index] = left_sql;
+				step.delim_sources[table_index] = left_sql;
 			}
-			string right_sql = AstToInlineSQL(*ast_node.children[1], inline_delim_sources);
+			string right_sql = AstToInlineSQL(*ast_node.children[1], step);
 			for (const TableIndex table_index : join.delim_table_indices) {
 				auto saved = saved_sources.find(table_index);
 				if (saved != saved_sources.end()) {
-					inline_delim_sources[table_index] = saved->second;
+					step.delim_sources[table_index] = saved->second;
 				} else {
-					inline_delim_sources.erase(table_index);
+					step.delim_sources.erase(table_index);
 				}
 			}
 
@@ -490,8 +489,8 @@ private:
 
 		if (type == "DelimGet") {
 			const AstDelimGetNode &delim_get = static_cast<const AstDelimGetNode &>(ast_node);
-			auto it = inline_delim_sources.find(delim_get.table_index);
-			if (it == inline_delim_sources.end()) {
+			auto it = step.delim_sources.find(delim_get.table_index);
+			if (it == step.delim_sources.end()) {
 				throw NotImplementedException(
 				    "LPTS_UNSUPPORTED_RECURSIVE_STEP: DelimGet table_index=%llu has no inline DELIM_JOIN source",
 				    (unsigned long long)delim_get.table_index.index);
@@ -519,7 +518,7 @@ private:
 				                       agg.cte_column_names[agg.group_by_columns.size() + i]);
 			}
 			sql += VecToSeparatedList(select_items);
-			sql += " FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			sql += " FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (!agg.group_by_clause.empty()) {
 				sql += " GROUP BY " + agg.group_by_clause;
 			}
@@ -531,7 +530,7 @@ private:
 			const AstDistinctNode &d = static_cast<const AstDistinctNode &>(ast_node);
 			const auto &cols =
 			    d.cte_column_names.empty() ? ast_node.children[0]->OutputColumnNames() : d.cte_column_names;
-			const string child_sql = "(" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			const string child_sql = "(" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (d.is_distinct_on && !d.distinct_on_targets.empty()) {
 				return BuildDistinctOnQuery(cols, d.distinct_on_targets, d.distinct_on_orders, child_sql);
 			}
@@ -541,7 +540,7 @@ private:
 		if (type == "Order") {
 			const AstOrderNode &o = static_cast<const AstOrderNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 1);
-			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (!o.order_items.empty()) {
 				sql += " ORDER BY " + VecToSeparatedList(o.order_items);
 			}
@@ -551,7 +550,7 @@ private:
 		if (type == "Limit") {
 			const AstLimitNode &l = static_cast<const AstLimitNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 1);
-			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (!l.limit_str.empty()) {
 				sql += " LIMIT " + l.limit_str + (l.is_percentage ? " %" : "");
 			}
@@ -564,7 +563,7 @@ private:
 		if (type == "TopN") {
 			const AstTopNNode &topn = static_cast<const AstTopNNode &>(ast_node);
 			D_ASSERT(ast_node.children.size() == 1);
-			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+			string sql = "SELECT * FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			if (!topn.order_items.empty()) {
 				sql += " ORDER BY " + VecToSeparatedList(topn.order_items);
 			}
@@ -591,7 +590,7 @@ private:
 					                       DialectQuoteIdent(u.cte_column_names[i], dialect));
 				}
 				return string(u.is_union_all ? "SELECT " : "SELECT DISTINCT ") + VecToSeparatedList(select_items) +
-				       " FROM (" + AstToInlineSQL(*ast_node.children[0], inline_delim_sources) + ")";
+				       " FROM (" + AstToInlineSQL(*ast_node.children[0], step) + ")";
 			}
 			string union_kw = u.is_union_all ? " UNION ALL " : " UNION ";
 			string union_sql;
@@ -599,7 +598,7 @@ private:
 				if (!union_sql.empty()) {
 					union_sql += union_kw;
 				}
-				union_sql += "(" + AstToInlineSQL(*child, inline_delim_sources) + ")";
+				union_sql += "(" + AstToInlineSQL(*child, step) + ")";
 			}
 			if (u.cte_column_names.empty()) {
 				return union_sql;
@@ -809,11 +808,11 @@ private:
 		// Materialize the FROM input: absorb the base-table scan, else recurse to a child CTE.
 		unordered_map<string, string> col_map; // visible col name → folded expr over FROM source.
 		vector<string> visible;                // visible column names, in order.
-		string from_clause;
+		SelectSource from;
 		if (absorb_get) {
-			from_clause = DialectQualifiedTableName(absorb_get->catalog, absorb_get->schema_path,
-			                                        absorb_get->table_name, dialect);
-			from_clause += RenderSnapshotSuffix(absorb_get->snapshot.get(), dialect);
+			from.sql = DialectQualifiedTableName(absorb_get->catalog, absorb_get->schema_path, absorb_get->table_name,
+			                                     dialect);
+			from.sql += RenderSnapshotSuffix(absorb_get->snapshot.get(), dialect);
 			for (size_t i = 0; i < absorb_get->cte_column_names.size(); i++) {
 				// Struct field-extraction columns are raw SQL expressions, emitted verbatim; plain columns
 				// are quoted identifiers.
@@ -824,7 +823,7 @@ private:
 			}
 		} else {
 			unique_ptr<CteNode> input_cte = FlattenNode(input);
-			from_clause = input_cte->cte_name;
+			from = {input_cte->cte_name, true};
 			visible = input_cte->cte_column_list;
 			for (const auto &c : input_cte->cte_column_list) {
 				col_map[c] = c;
@@ -952,11 +951,11 @@ private:
 		}
 		const size_t my_index = node_count++;
 		LPTS_DEBUG_PRINT("[LPTS-CTE] MergedSelect: block_" + std::to_string(my_index) +
-		                 " n_ops=" + std::to_string(n_ops) + " from='" + from_clause + "'");
-		return make_uniq<MergedSelectNode>(my_index, std::move(visible), std::move(select_exprs),
-		                                   std::move(from_clause), std::move(where_conditions),
-		                                   std::move(having_conditions), std::move(group_by_text),
-		                                   std::move(order_items), std::move(limit_out), std::move(offset_out));
+		                 " n_ops=" + std::to_string(n_ops) + " from='" + from.sql + "'");
+		return make_uniq<MergedSelectNode>(my_index, std::move(visible), std::move(select_exprs), std::move(from),
+		                                   std::move(where_conditions), std::move(having_conditions),
+		                                   std::move(group_by_text), std::move(order_items), std::move(limit_out),
+		                                   std::move(offset_out));
 	}
 
 	/// Mark a join's right (inner) side — which is always materialized in its own CTE — by appending
@@ -1013,8 +1012,7 @@ private:
 			LPTS_DEBUG_PRINT("[LPTS-CTE] CteRef: scan_" + std::to_string(my_index) + " -> SELECT FROM '" +
 			                 body_lpts_name + "'");
 			// scan_N(ref_col1, ...) AS (SELECT body_col1, ... FROM body_lpts_name)
-			auto scan = make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, "", vector<string>(),
-			                               body_lpts_name, 0, vector<string>(), body_lpts_cols);
+			auto scan = make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, body_lpts_name, body_lpts_cols);
 			if (DialectUsesBacktickQuotedIdentifiers(dialect)) {
 				// These are generated bindings and still need to follow the producer's renames.
 				scan->column_is_expression.assign(body_lpts_cols.size(), true);
@@ -1059,6 +1057,7 @@ private:
 			                 "' RIGHT='" + right_name + "' mark_expr='" + dj.mark_expression + "'");
 			auto join_node = make_uniq<JoinNode>(my_index, dj.cte_column_names, left_cte_name, right_name, dj.join_type,
 			                                     conditions, dj.mark_expression);
+			join_node->is_delim_join = true;
 			join_node->mark_lhs_key = dj.mark_lhs_key;
 			join_node->mark_rhs_key = dj.mark_rhs_key;
 			join_node->mark_correlation_conditions = dj.mark_correlation_conditions;
@@ -1127,12 +1126,14 @@ private:
 			                 "' stripped_cols=[" + VecToSeparatedList(stripped_cols) + "]");
 
 			// 4. Generate inline SQL for the recursive step.
-			const string recursive_step_sql = AstToInlineSQL(*ast_node.children[1]);
+			InlineStep step;
+			string recursive_step_sql = AstToInlineSQL(*ast_node.children[1], step);
 			LPTS_DEBUG_PRINT("[LPTS-CTE] RecursiveCte: recursive_step_sql='" + recursive_step_sql + "'");
 
 			// 5. Push the RecursiveCteNode and mark the list as recursive.
 			cte_nodes.push_back(make_uniq<RecursiveCteNode>(rec_index, stripped_cols, anchor_cte_name, anchor_lpts_cols,
-			                                                recursive_step_sql, rec.union_all));
+			                                                std::move(recursive_step_sql), std::move(step.cte_reads),
+			                                                rec.union_all));
 			has_recursive_cte = true;
 
 			// 6. Return a GetNode that maps the recursive CTE's exposed column names (stripped)
@@ -1140,8 +1141,7 @@ private:
 			const size_t scan_index = node_count++;
 			LPTS_DEBUG_PRINT("[LPTS-CTE] RecursiveCte: scan_" + std::to_string(scan_index) + " -> SELECT FROM '" +
 			                 rec_name + "'");
-			return make_uniq<GetNode>(scan_index, rec.output_col_names, "", vector<string>(), rec_name, 0,
-			                          vector<string>(), stripped_cols);
+			return make_uniq<GetNode>(scan_index, rec.output_col_names, rec_name, std::move(stripped_cols));
 		}
 
 		// Pipeline fusion: try to collapse a chain of single-child pipeline operators

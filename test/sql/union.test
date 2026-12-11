@@ -154,6 +154,161 @@ FROM lpts_query('SELECT id, name FROM users' || repeat(' UNION ALL SELECT id, de
 ----
 1	55
 
+# Distinct branch projections must stay local even when a UNION ALL has hundreds of arms.
+statement ok
+SET VARIABLE wide_union = (
+    SELECT string_agg('SELECT id + ' || i || ' AS id, name FROM users WHERE id <> ' || i,
+                      ' UNION ALL ' ORDER BY i)
+    FROM range(256) AS r(i)
+);
+
+statement ok
+SET VARIABLE wide_union_sql = (SELECT sql FROM lpts_query(getvariable('wide_union')));
+
+query II
+SELECT length(regexp_extract_all(getvariable('wide_union_sql'), '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')) <= 2,
+       length(regexp_extract_all(getvariable('wide_union_sql'), '(?m)^    UNION ALL$'))
+----
+true	255
+
+# Evaluate each wide plan on its own before comparing the two bags.
+statement ok
+CREATE TEMP TABLE wide_original AS FROM query(getvariable('wide_union'));
+
+statement ok
+CREATE TEMP TABLE wide_rewritten AS FROM query(getvariable('wide_union_sql'));
+
+query II
+SELECT (SELECT count(*) FROM (FROM wide_rewritten EXCEPT ALL FROM wide_original)),
+       (SELECT count(*) FROM (FROM wide_original EXCEPT ALL FROM wide_rewritten));
+----
+0	0
+
+# Each arm owns both filtered join inputs. Unmatched users still contribute a NULL department per arm.
+statement ok
+SET VARIABLE joined_union = (
+    SELECT string_agg('SELECT u.id, s.dept FROM users u LEFT JOIN staff s ON u.id = s.id AND s.salary <> ' || i ||
+                      ' WHERE u.id <> ' || i, ' UNION ALL ' ORDER BY i)
+    FROM range(256) AS r(i)
+);
+
+statement ok
+SET VARIABLE joined_union_sql = (SELECT sql FROM lpts_query(getvariable('joined_union')));
+
+query II
+SELECT length(regexp_extract_all(getvariable('joined_union_sql'), '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       length(regexp_extract_all(getvariable('joined_union_sql'), '(?m)^ +(?:LEFT|RIGHT) JOIN \($'))
+----
+1	256
+
+statement ok
+CREATE TEMP TABLE joined_original AS FROM query(getvariable('joined_union'));
+
+statement ok
+CREATE TEMP TABLE joined_rewritten AS FROM query(getvariable('joined_union_sql'));
+
+query II
+SELECT (SELECT count(*) FROM (FROM joined_rewritten EXCEPT ALL FROM joined_original)),
+       (SELECT count(*) FROM (FROM joined_original EXCEPT ALL FROM joined_rewritten));
+----
+0	0
+
+# Dialect output stays flat, but the DuckDB round-trip checker still enforces the WITH budget.
+statement ok
+SET lpts_dialect = 'postgres';
+
+query I
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')) > 640
+FROM lpts_query(getvariable('joined_union'));
+----
+true
+
+statement error
+FROM query(getvariable('joined_union'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
+
+statement ok
+RESET lpts_dialect;
+
+# Both arms see the materialized input in the UNION scope.
+query IT rowsort
+WITH shared AS MATERIALIZED (SELECT id, name FROM users)
+SELECT id, name FROM shared WHERE id <= 2
+UNION ALL
+SELECT id, name FROM shared WHERE id >= 2;
+----
+1	Alice
+2	Bob
+2	Bob
+3	Carol
+
+query II
+SELECT length(regexp_extract_all(sql, '(?m)^t[0-9]+_[a-z_]+ (\(|AS)')),
+       regexp_matches(sql, '(?m)^    t[0-9]+_[a-z_]+ .* AS MATERIALIZED \($')
+FROM lpts_query('WITH shared AS MATERIALIZED (SELECT id, name FROM users)
+                 SELECT id, name FROM shared WHERE id <= 2
+                 UNION ALL
+                 SELECT id, name FROM shared WHERE id >= 2');
+----
+1	true
+
+# A qualified base table can have the same name as a generated CTE in another arm.
+statement ok
+CREATE TABLE t0_scan AS SELECT id FROM staff;
+
+query I rowsort
+SELECT id FROM users WHERE id > 0 UNION ALL SELECT id FROM t0_scan WHERE id > 0;
+----
+1
+1
+2
+2
+3
+
+query I
+SELECT contains(sql, ') AS t0_scan (')
+FROM lpts_query('SELECT id FROM users WHERE id > 0 UNION ALL SELECT id FROM t0_scan WHERE id > 0');
+----
+true
+
+# Separate UNION inputs share a scan per arm, so those scans require an enclosing WITH scope.
+statement ok
+SET VARIABLE wide_shared_join = (
+    SELECT 'SELECT count(*) FROM (' || string_agg('SELECT id + 1 AS id FROM users WHERE id <> ' || i,
+                                                 ' UNION ALL ' ORDER BY i) ||
+           ') AS a JOIN (' || string_agg('SELECT id + 2 AS id FROM users WHERE id <> ' || i,
+                                         ' UNION ALL ' ORDER BY i) || ') AS b ON a.id = b.id'
+    FROM range(704) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('wide_shared_join'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
+
+# A step-local WITH uses the same budget as the surrounding recursive definitions.
+statement ok
+SET VARIABLE recursive_arms = (
+    SELECT ' SELECT n FROM seq' || string_agg(' UNION ALL SELECT id + ' || i || ' FROM users', '' ORDER BY i)
+    FROM range(635) AS r(i)
+);
+
+query I
+SELECT contains(sql, 'WITH RECURSIVE')
+FROM lpts_query('WITH RECURSIVE seq(n) AS (SELECT id FROM users UNION ALL SELECT n + 1 FROM seq WHERE n < 3)' ||
+                getvariable('recursive_arms'));
+----
+true
+
+statement error
+SELECT sql
+FROM lpts_query('WITH RECURSIVE seq(n) AS (SELECT id FROM users UNION ALL (
+                    WITH next AS MATERIALIZED (SELECT n + 1 FROM seq WHERE n < 3)
+                    SELECT * FROM next))' || getvariable('recursive_arms'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope name=641
+
 # A query compiling to more than 64 CTEs renders each CTE read once as a derived table, so the WITH list stays short.
 # DuckDB binds every entry of one WITH list as another nested plan node, and a few hundred overflow a 1 MB stack.
 query TIII

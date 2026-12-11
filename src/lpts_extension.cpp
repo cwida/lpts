@@ -470,15 +470,20 @@ static unique_ptr<LogicalOperator> LptsOptimizePlan(ClientContext &context, Bind
 ///   - REORDER_FILTER: only reorders expressions inside LogicalFilter nodes — safe.
 ///   - JOIN_FILTER_PUSHDOWN: attaches runtime dynamic filters to join/scan nodes; disabled
 ///     by default because LPTS serializes a static SQL string.
-static unique_ptr<LogicalOperator> PlanQuery(ClientContext &context, const string &query,
-                                             bool native_optimizer = false) {
+static unique_ptr<LogicalOperator> PlanQuery(ClientContext &context, const string &query, bool native_optimizer = false,
+                                             bool check_cte_depth = false) {
 	SqlDialect input_dialect = ReadInputDialect(context);
 	string normalized = NormalizeInputSqlToDuckDB(query, input_dialect);
+	// Check caller SQL before DuckDB walks its expressions. Standalone rewrites have already been checked.
+	if (!native_optimizer || check_cte_depth) {
+		CheckLptsSqlNesting(normalized);
+	}
 	Parser parser(context);
 	parser.ParseQuery(normalized);
 	if (parser.statements.empty()) {
 		throw ParserException("Failed to parse query: %s", normalized);
 	}
+	CheckLptsParsedQueryDepth(*parser.statements[0], check_cte_depth);
 	PreserveCurrentTimestampCalls(*parser.statements[0]);
 	LptsPlanningScope planning_scope;
 	Planner planner(context);
@@ -522,7 +527,7 @@ static string LptsPragmaFunction(ClientContext &context, const FunctionParameter
 	SqlDialect dialect = ReadDialect(context);
 	auto ast = LogicalPlanToAst(context, plan, dialect);
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
-	string result_sql = cte_list->ToQuery(true);
+	string result_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
 	// Return a substitute query that displays the result
 	string escaped = EscapeSingleQuotes(result_sql);
@@ -570,7 +575,7 @@ static unique_ptr<FunctionData> LptsTableBind(ClientContext &context, TableFunct
 	auto ast = LogicalPlanToAst(context, plan, dialect);
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
 
-	return BindSingleSqlResult(cte_list->ToQuery(true), return_types, names);
+	return BindSingleSqlResult(cte_list->ToQuery(true, {}, CteLayout::SCOPED), return_types, names);
 }
 
 static unique_ptr<FunctionData> LptsNormalizeTableBind(ClientContext &context, TableFunctionBindInput &input,
@@ -854,8 +859,8 @@ static void LptsExplainSqlOptimize(OptimizerExtensionInput &input, unique_ptr<Lo
 	auto inner_plan = PlanQuery(input.context, inner);
 	SqlDialect dialect = ReadDialect(input.context);
 	auto ast = LogicalPlanToAst(input.context, inner_plan, dialect);
-	auto cte_list = AstToCteList(*ast, dialect);
-	string sql = cte_list->ToQuery(true);
+	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
+	string sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
 	vector<LogicalType> types {LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto collection = make_uniq<ColumnDataCollection>(input.context, types);
@@ -1498,18 +1503,9 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 		rewrite_stage = CheckRewriteStage::LPTS_TRANSLATION;
 		auto ast = LogicalPlanToAst(input.context, orig_for_lpts, dialect);
 		has_recursive_cte = has_recursive_cte || (dialect == SqlDialect::DUCKDB && AstHasRecursiveCte(*ast));
-		auto cte_list = AstToCteList(*ast, dialect);
-		rewritten_sql = cte_list->ToQuery(true);
+		auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
+		rewritten_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 		rewrite_stage = CheckRewriteStage::REWRITTEN_REPLAN;
-		// Compare two normally optimized executions. Translation still uses the
-		// reusable, data-independent plan above.
-		auto rewritten = PlanQuery(input.context, rewritten_sql, /*native_optimizer=*/true);
-		rewritten->ResolveOperatorTypes();
-		if (rewritten->types.size() != col_count) {
-			throw InvalidInputException("LPTS check: rewritten query has %llu columns but the original has %llu",
-			                            static_cast<unsigned long long>(rewritten->types.size()),
-			                            static_cast<unsigned long long>(col_count));
-		}
 		if (has_recursive_cte) {
 			// Keep both results within one statement/snapshot, but make each query a separate
 			// materialized execution. A fused logical UNION can eagerly evaluate an otherwise
@@ -1518,8 +1514,19 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 			original_parser.ParseQuery(query);
 			string check_sql = BuildRecursiveCheckQuery(original_parser.statements[0]->ToString(),
 			                                            std::move(rewritten_sql), LPTS_CHECK_VERDICT_FUNCTION);
-			plan = PlanQuery(input.context, check_sql, /*native_optimizer=*/true);
+			plan = PlanQuery(input.context, check_sql, /*native_optimizer=*/true, /*check_cte_depth=*/true);
 			return;
+		}
+		// Compare two normally optimized executions. Translation still uses the
+		// reusable, data-independent plan above.
+		// Only the DuckDB renderer has already checked the generated CTE layout and SQL nesting.
+		auto rewritten = PlanQuery(input.context, rewritten_sql, /*native_optimizer=*/true,
+		                           /*check_cte_depth=*/dialect != SqlDialect::DUCKDB);
+		rewritten->ResolveOperatorTypes();
+		if (rewritten->types.size() != col_count) {
+			throw InvalidInputException("LPTS check: rewritten query has %llu columns but the original has %llu",
+			                            static_cast<unsigned long long>(rewritten->types.size()),
+			                            static_cast<unsigned long long>(col_count));
 		}
 
 		vector<unique_ptr<LogicalOperator>> children;

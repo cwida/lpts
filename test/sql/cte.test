@@ -170,6 +170,184 @@ SELECT MIN(x) FROM c39;
 ----
 40
 
+# A narrow list can still have a long dependency chain. Materialized input CTEs
+# let DuckDB bind each definition without expanding the whole input chain.
+statement ok
+SET lpts_merge_pipeline = false;
+
+statement ok
+SET VARIABLE deep_cte_chain = (
+    SELECT 'WITH c0 AS MATERIALIZED (SELECT id AS x FROM t), ' ||
+           string_agg('c' || i || ' AS MATERIALIZED (SELECT x + 1 AS x FROM c' || (i - 1) ||
+                      ' GROUP BY x HAVING sum(x) > -1 ORDER BY x DESC LIMIT ' || (i + 10) || ')', ', ' ORDER BY i) ||
+           ' SELECT x FROM c35'
+    FROM range(1, 36) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('deep_cte_chain'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency
+
+# A recursive step can extend an otherwise supported chain of outer CTEs.
+statement ok
+SET VARIABLE recursive_chain = (
+    SELECT 'WITH RECURSIVE c0 AS MATERIALIZED (SELECT id AS x FROM t), ' ||
+           string_agg('c' || i || ' AS MATERIALIZED (SELECT x + 1 AS x FROM c' || (i - 1) ||
+                      ' GROUP BY x HAVING sum(x) > -1 ORDER BY x DESC LIMIT ' || (i + 10) || ')', ', ' ORDER BY i) ||
+           ', seq(n) AS (SELECT x FROM c25 UNION ALL '
+    FROM range(1, 26) AS r(i)
+);
+
+statement ok
+SET VARIABLE recursive_chain_term = 'SELECT seq.n + 1 AS n FROM seq, c25 WHERE seq.n < 2';
+
+query I
+SELECT contains(sql, 'WITH RECURSIVE')
+FROM lpts_query(getvariable('recursive_chain') || getvariable('recursive_chain_term') || ') SELECT n FROM seq');
+----
+true
+
+statement ok
+SET VARIABLE recursive_chain_locals = (
+    SELECT '(WITH s0 AS MATERIALIZED (' || getvariable('recursive_chain_term') || '), ' ||
+           string_agg('s' || i || ' AS MATERIALIZED (SELECT n+0 AS n FROM s' || (i - 1) || ')', ', ' ORDER BY i) ||
+           ' SELECT n FROM s9)) SELECT n FROM seq'
+    FROM range(1, 10) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('recursive_chain') || getvariable('recursive_chain_locals'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
+
+# INSERT uses the same budget even without the recursive SELECT result wrapper.
+statement ok
+CREATE TABLE recursive_sink (n INTEGER);
+
+query I
+SELECT contains(sql, 'INSERT INTO')
+FROM lpts_query('INSERT INTO recursive_sink ' || getvariable('recursive_chain') ||
+                getvariable('recursive_chain_term') || ') SELECT n FROM seq');
+----
+true
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink ' || getvariable('recursive_chain') ||
+                           getvariable('recursive_chain_locals'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=CTE dependency name=161
+
+statement ok
+RESET lpts_merge_pipeline;
+
+# Refuse deeply nested input before asking DuckDB to plan it.
+statement error
+SELECT sql FROM lpts_query('SELECT ' || repeat('-(', 210) || 'id' || repeat(')', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+# Collection delimiters count before parsing, while delimiters in strings do not.
+statement error
+SELECT sql FROM lpts_query('SELECT ' || repeat('[', 210) || 'id' || repeat(']', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+statement error
+SELECT sql FROM lpts_query('SELECT ' || repeat('{field:', 210) || 'id' || repeat('}', 210) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+query I
+SELECT contains(sql, repeat('[{', 210))
+FROM lpts_query('SELECT $text$' || repeat('[{', 210) || '$text$ AS literal');
+----
+true
+
+# Infix operators also create a deep expression tree without any parentheses.
+statement error
+SELECT sql FROM lpts_query('SELECT id' || repeat('+1', 260) || ' FROM t');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+query I
+SELECT length(sql) > 0 FROM lpts_query('SELECT id' || repeat('+1', 64) || ' FROM t');
+----
+true
+
+# Depth also applies to expressions attached to table references and INSERT clauses.
+statement error
+SELECT sql FROM lpts_query('SELECT * FROM t PIVOT(count(*) FOR (id' || repeat('+0', 260) || ') IN (1))');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
+SELECT sql FROM lpts_query('SELECT id FROM t AT (VERSION => 1' || repeat('+0', 260) || ')');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink VALUES (1), (2' || repeat('+0', 260) || ')');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink VALUES (1) RETURNING n' || repeat('+0', 260));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement ok
+CREATE TABLE depth_conflict (n INTEGER PRIMARY KEY);
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO depth_conflict VALUES (1) ON CONFLICT (n) DO UPDATE SET n = excluded.n' ||
+                           repeat('+0', 260));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+# CASE levels consume stack even without parentheses around the nested expressions.
+statement ok
+SET VARIABLE nested_case = (
+    SELECT 'SELECT ' || string_agg('CASE WHEN id = -' || i || ' THEN 0 ELSE ', '' ORDER BY i) ||
+           'id' || repeat(' END', 200) || ' FROM t'
+    FROM range(1, 201) AS r(i)
+);
+
+statement error
+SELECT sql FROM lpts_query(getvariable('nested_case'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=SQL nesting
+
+query I
+SELECT contains(sql, repeat('(', 210))
+FROM lpts_query('SELECT ''' || repeat('(', 210) || ''' AS literal');
+----
+true
+
+query I
+SELECT contains(sql, repeat('(', 210))
+FROM lpts_query('SELECT $text$' || repeat('(', 210) || '$text$ AS literal');
+----
+true
+
+# The recursive comparison adds WITH definitions around SQL that fits on its own.
+statement ok
+SET VARIABLE recursive_near_limit = (
+    SELECT 'WITH RECURSIVE seq(n) AS (SELECT id FROM t UNION ALL SELECT n + 1 FROM seq WHERE n < 3) ' ||
+           'SELECT n FROM seq' || string_agg(' UNION ALL SELECT id + ' || i || ' FROM t', '' ORDER BY i)
+    FROM range(635) AS r(i)
+);
+
+query I
+SELECT contains(sql, 'WITH RECURSIVE') FROM lpts_query(getvariable('recursive_near_limit'));
+----
+true
+
+statement error
+FROM query(getvariable('recursive_near_limit'));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=WITH scope
+
 # A repeated NOT MATERIALIZED CTE doubles the optimized tree at each level.
 # Reuse its constant scans as well as its SELECT blocks so SQL size stays linear.
 query I
