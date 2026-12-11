@@ -976,6 +976,7 @@ class ParsedQueryDepth {
 			AddExpressions(recursive.key_targets, context);
 		} else if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
 			auto &insert = node.Cast<InsertQueryNode>();
+			// DuckDB stores direct VALUES inside this SELECT as an ExpressionListRef.
 			if (insert.select_statement) {
 				Add(insert.select_statement->node.get(), context);
 			}

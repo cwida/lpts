@@ -287,6 +287,11 @@ SELECT sql FROM lpts_query('SELECT id FROM t AT (VERSION => 1' || repeat('+0', 2
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
 
 statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink VALUES (1), (2' || repeat('+0', 260) || ')');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
 SELECT sql FROM lpts_query('INSERT INTO recursive_sink VALUES (1) RETURNING n' || repeat('+0', 260));
 ----
 LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
