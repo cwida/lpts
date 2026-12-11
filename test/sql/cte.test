@@ -275,6 +275,31 @@ SELECT length(sql) > 0 FROM lpts_query('SELECT id' || repeat('+1', 64) || ' FROM
 ----
 true
 
+# Depth also applies to expressions attached to table references and INSERT clauses.
+statement error
+SELECT sql FROM lpts_query('SELECT * FROM t PIVOT(count(*) FOR (id' || repeat('+0', 260) || ') IN (1))');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
+SELECT sql FROM lpts_query('SELECT id FROM t AT (VERSION => 1' || repeat('+0', 260) || ')');
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO recursive_sink VALUES (1) RETURNING n' || repeat('+0', 260));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
+statement ok
+CREATE TABLE depth_conflict (n INTEGER PRIMARY KEY);
+
+statement error
+SELECT sql FROM lpts_query('INSERT INTO depth_conflict VALUES (1) ON CONFLICT (n) DO UPDATE SET n = excluded.n' ||
+                           repeat('+0', 260));
+----
+LPTS_UNSUPPORTED_SQL_DEPTH: dialect=duckdb feature=expression tree
+
 # CASE levels consume stack even without parentheses around the nested expressions.
 statement ok
 SET VARIABLE nested_case = (

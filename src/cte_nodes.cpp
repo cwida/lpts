@@ -893,6 +893,12 @@ class ParsedQueryDepth {
 		}
 	}
 
+	void AddExpressions(vector<unique_ptr<ParsedExpression>> &expressions, Context context) {
+		for (auto &expression : expressions) {
+			Add(expression.get(), context);
+		}
+	}
+
 	bool IsRecursiveRead(idx_t producer, idx_t consumer) const {
 		if (definitions[producer].recursive) {
 			for (auto enclosing = optional_idx(consumer); enclosing.IsValid();) {
@@ -957,12 +963,8 @@ class ParsedQueryDepth {
 			Add(select.where_clause.get(), context);
 			Add(select.having.get(), context);
 			Add(select.qualify.get(), context);
-			for (auto &expression : select.select_list) {
-				Add(expression.get(), context);
-			}
-			for (auto &expression : select.groups.group_expressions) {
-				Add(expression.get(), context);
-			}
+			AddExpressions(select.select_list, context);
+			AddExpressions(select.groups.group_expressions, context);
 		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			for (auto &child : node.Cast<SetOperationNode>().children) {
 				Add(child.get(), context);
@@ -971,10 +973,20 @@ class ParsedQueryDepth {
 			auto &recursive = node.Cast<RecursiveCTENode>();
 			Add(recursive.left.get(), context);
 			Add(recursive.right.get(), context);
+			AddExpressions(recursive.key_targets, context);
 		} else if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
 			auto &insert = node.Cast<InsertQueryNode>();
 			if (insert.select_statement) {
 				Add(insert.select_statement->node.get(), context);
+			}
+			AddExpressions(insert.returning_list, context);
+			if (insert.on_conflict_info) {
+				auto &conflict = *insert.on_conflict_info;
+				Add(conflict.condition.get(), context);
+				if (conflict.set_info) {
+					AddExpressions(conflict.set_info->expressions, context);
+					Add(conflict.set_info->condition.get(), context);
+				}
 			}
 		}
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
@@ -983,9 +995,14 @@ class ParsedQueryDepth {
 
 	void Visit(TableRef &ref, Context context) {
 		switch (ref.type) {
-		case TableReferenceType::BASE_TABLE:
-			AddRead(ref.Cast<BaseTableRef>().GetQualifiedName(), context);
+		case TableReferenceType::BASE_TABLE: {
+			auto &base = ref.Cast<BaseTableRef>();
+			AddRead(base.GetQualifiedName(), context);
+			if (base.at_clause) {
+				Add(base.at_clause->Expression().get(), context);
+			}
 			break;
+		}
 		case TableReferenceType::SUBQUERY:
 			Add(ref.Cast<SubqueryRef>().subquery->node.get(), context);
 			break;
@@ -994,13 +1011,28 @@ class ParsedQueryDepth {
 			Add(join.left.get(), context);
 			Add(join.right.get(), context);
 			Add(join.condition.get(), context);
+			Add(join.ranking_expression.get(), context);
+			AddExpressions(join.duplicate_eliminated_columns, context);
+			break;
+		}
+		case TableReferenceType::TABLE_FUNCTION: {
+			auto &function = ref.Cast<TableFunctionRef>();
+			Add(function.function.get(), context);
+			if (function.subquery) {
+				Add(function.subquery->node.get(), context);
+			}
 			break;
 		}
 		case TableReferenceType::PIVOT: {
 			auto &pivot = ref.Cast<PivotRef>();
 			Add(pivot.source.get(), context);
-			for (auto &aggregate : pivot.aggregates) {
-				Add(aggregate.get(), context);
+			AddExpressions(pivot.aggregates, context);
+			for (auto &column : pivot.pivots) {
+				AddExpressions(column.pivot_expressions, context);
+				Add(column.subquery.get(), context);
+				for (auto &entry : column.entries) {
+					Add(entry.expr.get(), context);
+				}
 			}
 			break;
 		}
