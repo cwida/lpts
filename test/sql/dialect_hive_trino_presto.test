@@ -206,3 +206,66 @@ trino
 
 statement ok
 SET lpts_dialect = 'duckdb';
+
+# String literals. Hive treats backslash as the escape character and reads `''` inside a literal as two
+# adjacent literals, so an embedded quote renders as \' and a backslash as \\. Trino/Presto follow the SQL
+# standard: quotes double and a backslash is an ordinary character.
+
+statement ok
+CREATE TABLE quote_lits (id INTEGER, note VARCHAR);
+
+statement ok
+INSERT INTO quote_lits VALUES (1, 'it''s a \ path'), (2, 'x\y'), (3, 'plain');
+
+statement ok
+SET lpts_check = true;
+
+# The same literals round-trip through LPTS in the DuckDB dialect.
+query IT
+SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path' ORDER BY id;
+----
+2	x\y-'\
+3	plain-'\
+
+statement ok
+SET lpts_dialect = 'hive';
+
+query III
+SELECT contains(sql, $$!= ('it\'s a \\ path')$$),
+       contains(sql, $$concat(note, '-\'\\')$$),
+       contains(sql, $$a \ path$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+query I
+SELECT contains(sql, $$array('x', CAST(NULL AS STRING))$$) FROM lpts_query($$SELECT ['x', NULL] AS v$$);
+----
+true
+
+statement error
+SELECT sql FROM lpts_query('SELECT []::VARCHAR[]');
+----
+Hive cannot cast an expression to annotate an array literal
+
+statement ok
+SET lpts_dialect = 'trino';
+
+query III
+SELECT contains(sql, $$!= ('it''s a \ path')$$),
+       contains(sql, $$concat(note, '-''\')$$),
+       contains(sql, $$\\$$)
+FROM lpts_query($$SELECT id, concat(note, '-''\') AS tagged FROM quote_lits WHERE note <> 'it''s a \ path'$$);
+----
+true	true	false
+
+query I
+SELECT contains(sql, 'CAST(NULL AS ARRAY(REAL))') FROM lpts_query('SELECT NULL::FLOAT[]');
+----
+true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = false;

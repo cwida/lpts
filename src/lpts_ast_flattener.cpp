@@ -842,7 +842,7 @@ private:
 
 		if (filter_n) {
 			for (const auto &c : filter_n->conditions) {
-				where_conditions.push_back(SubstituteColumnTokens(c, col_map));
+				where_conditions.push_back(SubstituteColumnTokens(c, col_map, dialect));
 			}
 			// Honor COLUMN_LIFETIME pruning when the filter is the outermost op; an
 			// overlying projection would override `visible` anyway.
@@ -859,7 +859,8 @@ private:
 			unordered_map<string, string> nm;
 			vector<string> nv;
 			for (size_t i = 0; i < proj_bottom->cte_column_names.size(); i++) {
-				nm[proj_bottom->cte_column_names[i]] = SubstituteColumnTokens(proj_bottom->expressions[i], col_map);
+				nm[proj_bottom->cte_column_names[i]] =
+				    SubstituteColumnTokens(proj_bottom->expressions[i], col_map, dialect);
 				nv.push_back(proj_bottom->cte_column_names[i]);
 			}
 			col_map = std::move(nm);
@@ -867,22 +868,22 @@ private:
 		}
 		if (agg_n) {
 			for (const auto &group : agg_n->group_by_columns) {
-				if (IsBareUnsignedInteger(SubstituteColumnTokens(group, col_map))) {
+				if (IsBareUnsignedInteger(SubstituteColumnTokens(group, col_map, dialect))) {
 					return nullptr;
 				}
 			}
-			group_by_text = SubstituteColumnTokens(agg_n->group_by_clause, col_map);
+			group_by_text = SubstituteColumnTokens(agg_n->group_by_clause, col_map, dialect);
 			unordered_map<string, string> nm;
 			vector<string> nv;
 			// Output columns are group keys first, then aggregate expressions
 			// (mirrors AggregateNode::ToQuery / AstToInlineSQL ordering).
 			for (size_t i = 0; i < agg_n->group_by_columns.size(); i++) {
-				nm[agg_n->cte_column_names[i]] = SubstituteColumnTokens(agg_n->group_by_columns[i], col_map);
+				nm[agg_n->cte_column_names[i]] = SubstituteColumnTokens(agg_n->group_by_columns[i], col_map, dialect);
 				nv.push_back(agg_n->cte_column_names[i]);
 			}
 			for (size_t j = 0; j < agg_n->aggregate_expressions.size(); j++) {
 				const string &out = agg_n->cte_column_names[agg_n->group_by_columns.size() + j];
-				nm[out] = SubstituteColumnTokens(agg_n->aggregate_expressions[j], col_map);
+				nm[out] = SubstituteColumnTokens(agg_n->aggregate_expressions[j], col_map, dialect);
 				nv.push_back(out);
 			}
 			col_map = std::move(nm);
@@ -892,7 +893,7 @@ private:
 			// HAVING sits directly above the aggregate, so its conditions reference the aggregate's
 			// output columns — fold them with the post-aggregate map.
 			for (const auto &c : having_n->conditions) {
-				having_conditions.push_back(SubstituteColumnTokens(c, col_map));
+				having_conditions.push_back(SubstituteColumnTokens(c, col_map, dialect));
 			}
 			if (!having_n->projection_map.empty()) {
 				vector<string> pruned;
@@ -909,7 +910,7 @@ private:
 			vector<string> project_outputs;
 			project_outputs.reserve(proj_top->cte_column_names.size());
 			for (size_t i = 0; i < proj_top->cte_column_names.size(); i++) {
-				nm[proj_top->cte_column_names[i]] = SubstituteColumnTokens(proj_top->expressions[i], col_map);
+				nm[proj_top->cte_column_names[i]] = SubstituteColumnTokens(proj_top->expressions[i], col_map, dialect);
 				project_outputs.push_back(proj_top->cte_column_names[i]);
 				if (i < proj_top->visible_column_count) {
 					nv.push_back(proj_top->cte_column_names[i]);
@@ -932,7 +933,7 @@ private:
 		}
 		if (order_n) {
 			for (const auto &it : order_n->order_items) {
-				order_items.push_back(SubstituteColumnTokens(it, col_map));
+				order_items.push_back(SubstituteColumnTokens(it, col_map, dialect));
 			}
 		}
 		if (limit_n) {
@@ -1012,8 +1013,13 @@ private:
 			LPTS_DEBUG_PRINT("[LPTS-CTE] CteRef: scan_" + std::to_string(my_index) + " -> SELECT FROM '" +
 			                 body_lpts_name + "'");
 			// scan_N(ref_col1, ...) AS (SELECT body_col1, ... FROM body_lpts_name)
-			return make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, "", vector<string>(), body_lpts_name, 0,
-			                          vector<string>(), body_lpts_cols);
+			auto scan = make_uniq<GetNode>(my_index, cte_ref_node.cte_column_names, "", vector<string>(),
+			                               body_lpts_name, 0, vector<string>(), body_lpts_cols);
+			if (DialectUsesBacktickQuotedIdentifiers(dialect)) {
+				// These are generated bindings and still need to follow the producer's renames.
+				scan->column_is_expression.assign(body_lpts_cols.size(), true);
+			}
+			return scan;
 		}
 
 		// DelimJoin: special ordering — flatten outer (left) child first, then register the
