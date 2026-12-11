@@ -199,6 +199,128 @@ SELECT * FROM lpts_query('SELECT date_diff(''hour'', min(ts), max(ts)) FROM even
 ----
 LPTS_UNSUPPORTED_FUNCTION
 
+# Spark has no struct_extract: named struct fields render as field access, on scanned columns (including the
+# field-extraction pushdown into the scan), expressions and lambda parameters alike, at any nesting depth.
+statement ok
+CREATE TABLE spark_nested (s STRUCT(x INTEGER, "y z" DOUBLE[]), ls STRUCT(x DOUBLE)[], arr STRUCT(x DOUBLE)[2], d DOUBLE[2]);
+
+query IIII
+SELECT col.sql LIKE '%).`x`%' AND col.sql NOT LIKE '%struct_extract%',
+       expr.sql NOT LIKE '%struct_extract%',
+       lam.sql LIKE '%transform(%e -> %(e).`x`%' AND lam.sql NOT LIKE '%struct_extract%',
+       deep.sql LIKE '%).`y z`%' AND deep.sql NOT LIKE '%struct_extract%'
+FROM lpts_query('SELECT s.x FROM spark_nested') col,
+     lpts_query('SELECT ({''x'': d[1]}).x FROM spark_nested') expr,
+     lpts_query('SELECT list_transform(ls, lambda e: e.x + 1) FROM spark_nested') lam,
+     lpts_query('SELECT list_transform(s."y z", lambda e: e * 2), struct_extract_at(s, 2) FROM spark_nested') deep;
+----
+true	true	true	true
+
+# Spark arrays have no fixed size, so DuckDB's implicit ARRAY -> LIST cast (for list functions over an ARRAY column)
+# is the identity there instead of an unmappable cast.
+query II
+SELECT plain.sql LIKE '%transform(%d, %' AND plain.sql NOT LIKE '%CAST(%',
+       nested.sql LIKE '%transform(%arr, e -> %(e).`x`%' AND nested.sql NOT LIKE '%CAST(%'
+FROM lpts_query('SELECT list_transform(d, lambda e: e * e) FROM spark_nested') plain,
+     lpts_query('SELECT list_transform(arr, lambda e: e.x) FROM spark_nested') nested;
+----
+true	true
+
+# The same queries still round-trip in DuckDB, where struct_extract and the ARRAY cast stay as they are.
+statement ok
+INSERT INTO spark_nested VALUES ({'x': 1, 'y z': [0.5, NULL]}, [{'x': 2.0}, NULL], [{'x': 3.0}, {'x': 4.0}], [1.5, 2.5]);
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query IIIII
+SELECT s.x, ({'x': d[1]}).x, list_transform(ls, lambda e: e.x + 1), list_transform(s."y z", lambda e: e * 2),
+       struct_extract_at(s, 2) FROM spark_nested;
+----
+1	1.5	[3.0, NULL]	[1.0, NULL]	[0.5, NULL]
+
+query II
+SELECT list_transform(d, lambda e: e + 1), list_transform(arr, lambda e: e.x) FROM spark_nested;
+----
+[2.5, 3.5]	[3.0, 4.0]
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
+# A member name after a dereference is a struct field, not a generated column: the CTE column renaming leaves it
+# alone even when it collides with a column name (`t0_ls` vs. column `ls`). A key DuckDB matched
+# case-insensitively renders with the field's own spelling (`X` for 'x').
+statement ok
+CREATE TABLE spark_member (ls STRUCT(t0_ls INTEGER, ls INTEGER)[], u STRUCT("X" INTEGER, "y z" INTEGER)[], s STRUCT(t0_s INTEGER, "Y Z" INTEGER));
+
+statement ok
+INSERT INTO spark_member VALUES ([{'t0_ls': 1, 'ls': 2}], [{'X': 3, 'y z': 4}], {'t0_s': 5, 'Y Z': 6});
+
+query III
+SELECT member.sql LIKE '%(e).`t0_ls`%' AND member.sql NOT LIKE '%(e).`ls`%',
+       spelled.sql LIKE '%(e).`X`%' AND spelled.sql LIKE '%(e).`y z`%' AND spelled.sql NOT LIKE '%(e).`x`%',
+       pushed.sql LIKE '%(`s`).`t0_s`%' AND pushed.sql LIKE '%(`s`).`Y Z`%'
+FROM lpts_query('SELECT list_transform(ls, lambda e: e.t0_ls) FROM spark_member') member,
+     lpts_query('SELECT list_transform(u, lambda e: struct_extract(e, ''x'') + e."Y Z") FROM spark_member') spelled,
+     lpts_query('SELECT s.t0_s, s."y z" FROM spark_member') pushed;
+----
+true	true	true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query IIII
+SELECT list_transform(ls, lambda e: e.t0_ls), list_transform(u, lambda e: struct_extract(e, 'x') + e."Y Z"),
+       s.t0_s, s."y z" FROM spark_member;
+----
+[1]	[7]	5	6
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
+# A backtick-quoted member is one token for the final self-alias cleanup too: `x AS x` must not lose ` AS x`.
+statement ok
+CREATE TABLE spark_member_alias (s STRUCT("x AS x" INTEGER, x INTEGER), u STRUCT("x AS x" INTEGER, x INTEGER)[]);
+
+statement ok
+INSERT INTO spark_member_alias VALUES ({'x AS x': 1, 'x': 2}, [{'x AS x': 3, 'x': 4}]);
+
+query II
+SELECT pushed.sql LIKE '%(`s`).`x AS x`%', member.sql LIKE '%(e).`x AS x`%'
+FROM lpts_query('SELECT s."x AS x" AS v, COUNT(*) FROM spark_member_alias GROUP BY ALL') pushed,
+     lpts_query('SELECT list_transform(u, lambda e: e."x AS x") AS v FROM spark_member_alias') member;
+----
+true	true
+
+statement ok
+SET lpts_dialect = 'duckdb';
+
+statement ok
+SET lpts_check = true;
+
+query III
+SELECT s."x AS x" AS v, COUNT(*), list_transform(any_value(u), lambda e: e."x AS x") FROM spark_member_alias GROUP BY ALL;
+----
+1	1	[3]
+
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
 query I
 SELECT sql LIKE '%CAST(ts AS TIMESTAMP_LTZ)%' AS timestamp_with_time_zone
 FROM lpts_query('SELECT CAST(ts AS TIMESTAMPTZ) FROM events');

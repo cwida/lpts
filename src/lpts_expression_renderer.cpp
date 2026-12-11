@@ -234,6 +234,80 @@ static bool UsesArrowLambdaSyntax(SqlDialect dialect) {
 	return dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE || dialect == SqlDialect::TRINO_PRESTO;
 }
 
+// The field a struct_extract(value, 'name') or struct_extract_at(value, i) call reads from a named struct.
+static bool TryGetExtractedStructField(const BoundFunctionExpression &func_expr, string &field) {
+	const auto &name = func_expr.Function().GetName().GetIdentifierName();
+	const auto &children = func_expr.GetChildren();
+	if ((name != "struct_extract" && name != "struct_extract_at") || children.size() != 2 ||
+	    children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &struct_type = children[0]->GetReturnType();
+	if (struct_type.id() != LogicalTypeId::STRUCT || StructType::IsUnnamed(struct_type)) {
+		return false;
+	}
+	const auto &key = children[1]->Cast<BoundConstantExpression>().GetValue();
+	if (key.IsNull()) {
+		return false;
+	}
+	if (key.type().id() == LogicalTypeId::VARCHAR) {
+		// DuckDB resolves the key case-insensitively; the target needs the field's own spelling.
+		const auto requested = key.GetValue<string>();
+		for (auto &child : StructType::GetChildTypes(struct_type)) {
+			if (StringUtil::CIEquals(child.first.GetIdentifierName(), requested)) {
+				field = child.first.GetIdentifierName();
+				return true;
+			}
+		}
+		return false;
+	}
+	if (name == "struct_extract_at" && key.type().IsIntegral()) {
+		auto index = key.GetValue<int64_t>();
+		if (index < 1 || NumericCast<idx_t>(index) > StructType::GetChildCount(struct_type)) {
+			return false;
+		}
+		field = StructType::GetChildName(struct_type, NumericCast<idx_t>(index - 1)).GetIdentifierName();
+		return true;
+	}
+	return false;
+}
+
+// The renderer recurses once per expression level, so these renderings live outside its frame: inlined, their
+// temporaries would grow every level's frame and overflow the stack on deeply nested expressions.
+#if defined(_MSC_VER)
+#define LPTS_NOINLINE __declspec(noinline)
+#else
+#define LPTS_NOINLINE __attribute__((noinline))
+#endif
+
+// Spark, Hive and Trino have no struct_extract(); a named field is read with `(value).field`.
+static LPTS_NOINLINE bool TryRenderStructFieldAccess(const LptsExpressionRenderer &renderer,
+                                                     const BoundFunctionExpression &func_expr, SqlDialect dialect,
+                                                     std::ostringstream &out) {
+	string field;
+	if (!UsesArrowLambdaSyntax(dialect) || !TryGetExtractedStructField(func_expr, field)) {
+		return false;
+	}
+	out << "(" << renderer.ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")."
+	    << DialectQuoteIdent(field, dialect);
+	return true;
+}
+
+// Spark, Hive and Trino arrays have no fixed size, so DuckDB's implicit ARRAY -> LIST cast (e.g. feeding an ARRAY
+// to list_transform) is the identity there.
+static LPTS_NOINLINE bool TryRenderArrayToListCast(const LptsExpressionRenderer &renderer,
+                                                   const BoundFunctionExpression &cast_expr, SqlDialect dialect,
+                                                   std::ostringstream &out) {
+	const auto &child = BoundCastExpression::Child(cast_expr);
+	if (!UsesArrowLambdaSyntax(dialect) || child.GetReturnType().id() != LogicalTypeId::ARRAY ||
+	    cast_expr.GetReturnType().id() != LogicalTypeId::LIST ||
+	    ArrayType::GetChildType(child.GetReturnType()) != ListType::GetChildType(cast_expr.GetReturnType())) {
+		return false;
+	}
+	out << renderer.ExpressionToAliasedString(child);
+	return true;
+}
+
 static void CheckArrayTypeForDialect(const LogicalType &type, SqlDialect dialect) {
 	const auto element = NestedSequenceChildType(type).id();
 	if (element != LogicalTypeId::LIST && element != LogicalTypeId::ARRAY) {
@@ -739,7 +813,9 @@ bool LptsExpressionRenderer::RenderStructExtractPath(const string &base_expressi
 			}
 			field_name = StructType::GetChildName(current_type, field_position).GetIdentifierName();
 			current_type = child_types[field_position].second;
-			expression = "struct_extract(" + expression + ", " + DialectQuoteString(field_name, dialect) + ")";
+			expression = UsesArrowLambdaSyntax(dialect)
+			                 ? "(" + expression + ")." + DialectQuoteIdent(field_name, dialect)
+			                 : "struct_extract(" + expression + ", " + DialectQuoteString(field_name, dialect) + ")";
 		} else {
 			field_name = child.GetFieldName();
 			expression += "[" + DialectQuoteString(field_name, dialect) + "]";
@@ -1615,6 +1691,9 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 				expr_str << ExpressionToAliasedString(BoundCastExpression::Child(cast_expr));
 				break;
 			}
+			if (TryRenderArrayToListCast(*this, cast_expr, dialect, expr_str)) {
+				break;
+			}
 			expr_str << (BoundCastExpression::IsTryCast(cast_expr) ? "TRY_CAST(" : "CAST(");
 			expr_str << ExpressionToAliasedString(cast_child);
 			if (dialect == SqlDialect::SPARK && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT &&
@@ -1712,6 +1791,9 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			break;
 		}
 		ValidateFunctionForDialect(func_expr, dialect);
+		if (TryRenderStructFieldAccess(*this, func_expr, dialect, expr_str)) {
+			break;
+		}
 		if (dialect == SqlDialect::FELDERA && func_expr.GetChildren().size() == 1 &&
 		    (func_expr.Function().GetName().GetIdentifierName() == "year" ||
 		     func_expr.Function().GetName().GetIdentifierName() == "month")) {
