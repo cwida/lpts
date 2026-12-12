@@ -1848,6 +1848,19 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			expr_str << "], " << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")";
 			break;
 		}
+		// DuckDB's list constructor ([a, b]) is an ARRAY[...] constructor in PostgreSQL and Trino. The cast keeps the
+		// list's element type (and gives an empty list one).
+		if ((dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO) &&
+		    func_expr.Function().GetName().GetIdentifierName() == "list_value" &&
+		    func_expr.GetReturnType().id() == LogicalTypeId::LIST) {
+			CheckArrayTypeForDialect(func_expr.GetReturnType(), dialect);
+			expr_str << "CAST(ARRAY[";
+			for (idx_t i = 0; i < func_expr.GetChildren().size(); i++) {
+				expr_str << (i > 0 ? ", " : "") << ExpressionToAliasedString(func_expr.GetChildren()[i]);
+			}
+			expr_str << "] AS " << RenderLiteralType(func_expr.GetReturnType(), dialect) << ")";
+			break;
+		}
 		ValidateFunctionForDialect(func_expr, dialect);
 		if (TryRenderStructFieldAccess(*this, func_expr, dialect, expr_str)) {
 			break;

@@ -383,6 +383,30 @@ SELECT sql FROM lpts_query($$SELECT id FROM like_rows_postgres WHERE s GLOB p$$)
 ----
 LPTS_UNSUPPORTED_FUNCTION
 
+# DuckDB's list constructor is PostgreSQL's ARRAY[...] constructor, cast to keep the element type.
+query III
+SELECT k, y, e FROM (SELECT [id::DOUBLE] AS k, [s, NULL] AS y, []::INT[] AS e, id FROM like_rows_postgres) ORDER BY id;
+----
+[1.0]	[abc, NULL]	[]
+[2.0]	[a_c, NULL]	[]
+[3.0]	['A\\_C', NULL]	[]
+[4.0]	[xBy, NULL]	[]
+[5.0]	[NULL, NULL]	[]
+[6.0]	[a%c, NULL]	[]
+[7.0]	[ÄbC, NULL]	[]
+[8.0]	['', NULL]	[]
+
+query I
+SELECT contains(sql, 'CAST(ARRAY[CAST(id AS DOUBLE PRECISION)] AS DOUBLE PRECISION[])') AND NOT contains(sql, 'list_value')
+FROM lpts_query($$SELECT [id::DOUBLE] AS k FROM like_rows_postgres$$);
+----
+true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT [[id]] AS k FROM like_rows_postgres$$);
+----
+PostgreSQL multidimensional arrays flatten nested list elements
+
 statement ok
 SET lpts_dialect = 'duckdb';
 
