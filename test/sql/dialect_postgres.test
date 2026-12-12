@@ -341,6 +341,48 @@ SELECT contains(sql, 'CAST(NULL AS DOUBLE PRECISION[])') FROM lpts_query('SELECT
 ----
 true
 
+# DuckDB binds LIKE as ~~ / !~~, ILIKE as ~~* / !~~*, LIKE ... ESCAPE as like_escape, and its LIKE optimizer
+# turns 'x%', '%x' and '%x%' into prefix / suffix / contains. None of these is PostgreSQL syntax. lpts_check
+# re-runs each rendered query in DuckDB, so the rows below are also checked against the original query.
+statement ok
+CREATE TABLE like_rows_postgres (id INTEGER, s VARCHAR, p VARCHAR);
+
+statement ok
+INSERT INTO like_rows_postgres VALUES (1, 'abc', 'a%'), (2, 'a_c', 'a\_c'), (3, 'A\_C', '%\_%'), (4, 'xBy', 'X_Y'),
+    (5, NULL, 'a'), (6, 'a%c', NULL), (7, 'ÄbC', 'äb%'), (8, '', '');
+
+statement ok
+SET lpts_dialect = 'postgres';
+
+query IIIIIIIIIIIIII
+SELECT id, s LIKE p, s ILIKE p, s NOT LIKE p, s NOT ILIKE p, s LIKE p ESCAPE '\', s NOT ILIKE p ESCAPE '\',
+       s LIKE 'z' ESCAPE '', s LIKE 'a\_c', prefix(s, 'a'), suffix(s, 'c'), contains(s, 'b'), suffix(s, p),
+       s LIKE '%b%' OR s LIKE 'ab%' OR s LIKE '%bc'
+FROM like_rows_postgres ORDER BY id;
+----
+1	true	true	false	false	true	false	false	false	true	true	true	false	true
+2	false	false	true	true	true	false	false	false	true	true	false	false	false
+3	true	true	false	false	true	false	false	false	false	false	false	false	false
+4	false	true	true	false	false	false	false	false	false	false	false	false	false
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+6	NULL	NULL	NULL	NULL	NULL	NULL	false	false	true	true	false	NULL	false
+7	false	true	true	false	false	false	false	false	false	false	true	false	true
+8	true	true	false	false	true	false	false	false	false	false	false	true	false
+
+query IIIIII
+SELECT NOT contains(sql, '~~'), contains(sql, $$(s LIKE p ESCAPE '')$$), contains(sql, $$(s NOT ILIKE p ESCAPE '')$$),
+       contains(sql, $$(s LIKE p ESCAPE '\')$$), contains(sql, $$starts_with(s, 'a')$$),
+       contains(sql, $$(substr(s, greatest(length(s) - length(p) + 1, 1)) = p)$$)
+FROM lpts_query($$SELECT s LIKE p, s NOT ILIKE p, s LIKE p ESCAPE '\', prefix(s, 'a'), contains(s, 'b'), suffix(s, p)
+FROM like_rows_postgres$$);
+----
+true	true	true	true	true	true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT id FROM like_rows_postgres WHERE s GLOB p$$);
+----
+LPTS_UNSUPPORTED_FUNCTION
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

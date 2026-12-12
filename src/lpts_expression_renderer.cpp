@@ -1147,6 +1147,64 @@ string UnquotedDatetimeUnitLiteral(const unique_ptr<Expression> &arg) {
 
 } // namespace
 
+bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpression &func_expr,
+                                                         string &result) const {
+	D_ASSERT(dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO);
+	const string &name = func_expr.Function().GetName().GetIdentifierName();
+	const auto &children = func_expr.GetChildren();
+	if (name == "~~~" || name == "!~~~") {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "function", name, "BOUND_FUNCTION",
+		                        "no GLOB equivalent for target dialect");
+	}
+	if ((name == "prefix" || name == "suffix" || name == "contains") && children.size() == 2 &&
+	    children[0]->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+		// DuckDB's LIKE optimizer turns 'x%', '%x' and '%x%' patterns into these. Both dialects have starts_with and
+		// strpos; a suffix compares the string's tail of the needle's length (all of it when the needle is longer).
+		auto haystack = ExpressionToAliasedString(children[0]);
+		auto needle = ExpressionToAliasedString(children[1]);
+		if (name == "prefix") {
+			result = "starts_with(" + haystack + ", " + needle + ")";
+		} else if (name == "contains") {
+			result = "(strpos(" + haystack + ", " + needle + ") > 0)";
+		} else {
+			result = "(substr(" + haystack + ", greatest(length(" + haystack + ") - length(" + needle +
+			         ") + 1, 1)) = " + needle + ")";
+		}
+		return true;
+	}
+	const bool escaped =
+	    name == "like_escape" || name == "not_like_escape" || name == "ilike_escape" || name == "not_ilike_escape";
+	if (!escaped && name != "~~" && name != "!~~" && name != "~~*" && name != "!~~*") {
+		return false;
+	}
+	if (children.size() != (escaped ? 3u : 2u)) {
+		return false;
+	}
+	const bool negated = name[0] == '!' || StringUtil::StartsWith(name, "not_");
+	const bool insensitive = StringUtil::Contains(name, "*") || StringUtil::Contains(name, "ilike");
+	// DuckDB's ILIKE lowercases the string and the pattern (not the escape character) and then matches as LIKE.
+	// Trino has no ILIKE, so it spells exactly that.
+	const bool lower_operands = insensitive && dialect == SqlDialect::TRINO_PRESTO;
+	auto operand = [&](idx_t i) {
+		auto sql = ExpressionToAliasedString(children[i]);
+		return lower_operands ? "lower(" + sql + ")" : sql;
+	};
+	result = "(" + operand(0) + (negated ? " NOT " : " ") + (insensitive && !lower_operands ? "ILIKE " : "LIKE ") +
+	         operand(1);
+	// An empty escape string means no escape character in DuckDB; Trino rejects ESCAPE ''.
+	const bool no_escape = !escaped || (children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	                                    !children[2]->Cast<BoundConstantExpression>().GetValue().IsNull() &&
+	                                    children[2]->Cast<BoundConstantExpression>().GetValue().ToString().empty());
+	if (!no_escape) {
+		result += " ESCAPE " + ExpressionToAliasedString(children[2]);
+	} else if (dialect == SqlDialect::POSTGRES) {
+		// DuckDB's LIKE without ESCAPE has no escape character; PostgreSQL's defaults to a backslash.
+		result += " ESCAPE ''";
+	}
+	result += ")";
+	return true;
+}
+
 bool LptsExpressionRenderer::IsCountStar(const string &name, idx_t argument_count) {
 	// DuckDB represents COUNT(*) as either count_star or the nullary count overload.
 	return argument_count == 0 && (name == "count_star" || name == "count");
@@ -1824,6 +1882,13 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			expr_str << "(strpos(" << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ", "
 			         << ExpressionToAliasedString(func_expr.GetChildren()[1]) << ") > 0)";
 			break;
+		}
+		if (dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO) {
+			string like_sql;
+			if (RenderStringMatchForDialect(func_expr, like_sql)) {
+				expr_str << like_sql;
+				break;
+			}
 		}
 		// Dialect-specific function name remapping (see dialect_function_map.hpp).
 		string func_name = RemapFunctionNameForDialect(func_expr.Function().GetName().GetIdentifierName(), dialect);
