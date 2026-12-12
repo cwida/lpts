@@ -1,10 +1,3 @@
-//==============================================================================
-// cte_nodes.cpp
-//
-// CTE node class implementations: ToQuery() for each node type, and CteList
-// serialization to a SQL string.
-//==============================================================================
-
 #include "cte_nodes.hpp"
 #include "lpts_helpers.hpp"
 #include "lpts_debug.hpp"
@@ -32,24 +25,6 @@
 namespace duckdb {
 
 namespace {
-
-bool GetNodeColumnsAreExpressions(const string &table_name) {
-	return table_name == "(SELECT 1)";
-}
-
-// Render a scan's projected columns: plain identifiers are dialect-quoted; entries flagged in `is_expr`
-// (struct field-extraction pushdowns like `struct_extract(c, 'a')`) are emitted verbatim. `is_expr` may be
-// empty (or shorter than `column_names`), in which case the missing entries are treated as identifiers.
-vector<string> RenderGetSelectColumns(const vector<string> &column_names, const vector<bool> &is_expr,
-                                      SqlDialect dialect) {
-	vector<string> out;
-	out.reserve(column_names.size());
-	for (size_t i = 0; i < column_names.size(); i++) {
-		const bool raw = i < is_expr.size() && is_expr[i];
-		out.push_back(raw ? column_names[i] : DialectQuoteIdent(column_names[i], dialect));
-	}
-	return out;
-}
 
 void RequireDuckDBDialect(SqlDialect dialect, const string &node_name, const string &feature) {
 	if (dialect == SqlDialect::DUCKDB) {
@@ -139,41 +114,6 @@ void VisitSelectSources(SELECT &parts, VISITOR visit) {
 void AppendJoin(std::ostringstream &s, const SelectJoin &join, const string &separator) {
 	s << separator << EnumUtil::ToString(join.type) << " JOIN " << join.right.sql << separator << "ON "
 	  << join.condition;
-}
-
-/// Single-line tail (" FROM ... [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT/OFFSET]").
-string RenderTail(const SelectParts &p, SqlDialect dialect) {
-	std::ostringstream t;
-	t << " FROM " << p.from.sql;
-	if (p.join) {
-		AppendJoin(t, *p.join, " ");
-	}
-	if (!p.where_conds.empty()) {
-		t << " WHERE ";
-		for (size_t i = 0; i < p.where_conds.size(); i++) {
-			t << (i ? " AND " : "") << "(" << p.where_conds[i] << ")";
-		}
-	}
-	if (!p.group_by.empty()) {
-		t << " GROUP BY " << p.group_by;
-	}
-	if (!p.having_conds.empty()) {
-		t << " HAVING ";
-		for (size_t i = 0; i < p.having_conds.size(); i++) {
-			t << (i ? " AND " : "") << "(" << p.having_conds[i] << ")";
-		}
-	}
-	const vector<string> tail_order_items = GuardOrdinalOrderItems(p.order_items, dialect);
-	if (!tail_order_items.empty()) {
-		t << " ORDER BY " << VecToSeparatedList(tail_order_items);
-	}
-	if (!p.limit.empty()) {
-		t << " LIMIT " << p.limit;
-	}
-	if (!p.offset.empty()) {
-		t << " OFFSET " << p.offset;
-	}
-	return t.str();
 }
 
 /// Append `items` joined by `sep`, breaking to a new line indented to `indent` columns whenever the
@@ -361,36 +301,51 @@ struct CteRead {
 };
 
 struct PreparedCte {
-	CteNode *node;
-	bool has_select_parts;
+	const CteNode *node;
 	bool materialized;
-	SelectParts select_parts;
-	string body;
+	CteBody body;
 	vector<CteRead> reads;
+
+	const SelectParts *Select() const {
+		return std::get_if<SelectParts>(&body);
+	}
+
+	template <class CALLBACK>
+	void VisitFragments(CALLBACK callback) {
+		if (auto *parts = std::get_if<SelectParts>(&body)) {
+			VisitSelectFragments(*parts, callback);
+		} else {
+			callback(std::get<string>(body), false);
+		}
+	}
 };
 
-string BuildReuseSignature(const CteNode &node, SelectParts parts, SqlDialect dialect) {
-	unordered_map<string, string> output_names;
-	for (idx_t i = 0; i < node.cte_column_list.size(); i++) {
-		output_names[node.cte_column_list[i]] = "__lpts_output_" + std::to_string(i);
+string BuildReuseSignature(const PreparedCte &entry, const unordered_map<string, string> &replacements,
+                           SqlDialect dialect) {
+	const auto &columns = entry.node->cte_column_list;
+	const auto prefix = std::to_string(columns.size()) + "\n";
+	if (auto *parts = entry.Select()) {
+		SelectParts canonical = *parts;
+		RenameParts(canonical, replacements, dialect);
+		unordered_map<string, string> output_names;
+		for (idx_t i = 0; i < columns.size(); i++) {
+			output_names[columns[i]] = "__lpts_output_" + std::to_string(i);
+		}
+		RenameParts(canonical, output_names, dialect);
+		return prefix + RenderSelectPretty(canonical, {}, 0, dialect);
 	}
-	RenameParts(parts, output_names, dialect);
-	return std::to_string(node.cte_column_list.size()) + "\n" + RenderSelectPretty(parts, {}, 0, dialect);
-}
-
-string BuildReuseSignature(const CteNode &node, const string &body) {
-	return std::to_string(node.cte_column_list.size()) + "\n" + body;
+	return prefix + std::get<string>(entry.body);
 }
 
 vector<CteRead> CollectCteReads(const PreparedCte &entry, SqlDialect dialect) {
 	vector<CteRead> reads;
-	if (entry.has_select_parts) {
-		VisitSelectSources(entry.select_parts, [&](const SelectSource &source) {
+	if (auto *parts = entry.Select()) {
+		VisitSelectSources(*parts, [&](const SelectSource &source) {
 			if (source.is_cte) {
 				reads.push_back({source.sql, true});
 			}
 		});
-		for (const auto &name : entry.select_parts.additional_cte_reads) {
+		for (const auto &name : parts->additional_cte_reads) {
 			reads.push_back({name});
 		}
 	} else {
@@ -518,25 +473,17 @@ unordered_set<string> CompactFlatWithList(vector<PreparedCte> &prepared, const s
 	}
 	unordered_map<string, CteReferenceCounts> counts;
 	for (auto &consumer : prepared) {
-		if (consumer.has_select_parts) {
-			VisitSelectFragments(consumer.select_parts, [&](string &fragment, bool starts_from_clause) {
-				CountRelationReferences(fragment, starts_from_clause, known_cte_names, counts);
-			});
-		} else {
-			CountRelationReferences(consumer.body, false, known_cte_names, counts);
-		}
+		consumer.VisitFragments([&](const string &fragment, bool starts_from_clause) {
+			CountRelationReferences(fragment, starts_from_clause, known_cte_names, counts);
+		});
 	}
 	unordered_map<string, string> derived_tables;
 	for (auto &entry : prepared) {
 		// Dependencies come first in the list, so every derived table read here is already complete.
 		if (!derived_tables.empty()) {
-			if (entry.has_select_parts) {
-				VisitSelectFragments(entry.select_parts, [&](string &fragment, bool starts_from_clause) {
-					fragment = SubstituteDerivedTables(fragment, starts_from_clause, derived_tables);
-				});
-			} else {
-				entry.body = SubstituteDerivedTables(entry.body, false, derived_tables);
-			}
+			entry.VisitFragments([&](string &fragment, bool starts_from_clause) {
+				fragment = SubstituteDerivedTables(fragment, starts_from_clause, derived_tables);
+			});
 		}
 		const auto &name = entry.node->cte_name;
 		auto reads = read_counts.find(name);
@@ -549,8 +496,8 @@ unordered_set<string> CompactFlatWithList(vector<PreparedCte> &prepared, const s
 		for (const auto &c : entry.node->cte_column_list) {
 			cols.push_back(QuoteIdentifier(c));
 		}
-		const auto body =
-		    entry.has_select_parts ? RenderSelectPretty(entry.select_parts, {}, 0, SqlDialect::DUCKDB) : entry.body;
+		const auto *parts = entry.Select();
+		const auto body = parts ? RenderSelectPretty(*parts, {}, 0, SqlDialect::DUCKDB) : std::get<string>(entry.body);
 		string derived = "(" + body + ") AS " + name;
 		if (!cols.empty()) {
 			derived += " (" + VecToSeparatedList(cols) + ")";
@@ -580,7 +527,7 @@ string RenderUnion(const UnionNode &node, idx_t indent, RENDER_BRANCH render_bra
 
 const UnionNode *GetUnionAll(const PreparedCte &entry) {
 	// Deduplication may have replaced a UnionNode's body with a plain SELECT.
-	auto *node = entry.has_select_parts ? nullptr : dynamic_cast<const UnionNode *>(entry.node);
+	auto *node = entry.Select() ? nullptr : dynamic_cast<const UnionNode *>(entry.node);
 	return node && node->IsUnionAll() ? node : nullptr;
 }
 
@@ -676,7 +623,7 @@ public:
 			}
 			scopes[body] = {owner, scopes[owner].depth + 1, owner != 0 || OpensQueryScope(entry), {}};
 			auto reads = read_counts.find(entry.node->cte_name);
-			inlined[i] = owner != 0 && owner == owners[i] && can_inline && source_use[i] && entry.has_select_parts &&
+			inlined[i] = owner != 0 && owner == owners[i] && can_inline && source_use[i] && entry.Select() &&
 			             !entry.materialized && reads != read_counts.end() && reads->second == 1;
 			owners[i] = owner;
 			if (!inlined[i]) {
@@ -805,8 +752,8 @@ class QueryRenderer {
 			Definitions(out, QueryScopes::Body(i), indent);
 		}
 		const auto &entry = prepared[i];
-		if (entry.has_select_parts) {
-			out << Select(entry.select_parts, indent, names, scopes.Scoped() && indent > INDENT_WIDTH);
+		if (auto *parts = entry.Select()) {
+			out << Select(*parts, indent, names, scopes.Scoped() && indent > INDENT_WIDTH);
 		} else if (auto start = scopes.BranchStart(i)) {
 			out << RenderUnion(*GetUnionAll(entry), indent, [&](SelectParts arm, idx_t branch) {
 				auto scope = start + branch;
@@ -821,7 +768,7 @@ class QueryRenderer {
 				return sql.str();
 			});
 		} else {
-			out << string(indent, ' ') << SubstituteColumnTokens(entry.body, rename, dialect);
+			out << string(indent, ' ') << SubstituteColumnTokens(std::get<string>(entry.body), rename, dialect);
 		}
 		return out.str();
 	}
@@ -845,7 +792,7 @@ public:
 			const auto cols = RenamedColumns(*entry.node, rename, dialect);
 			out << pad << RenderCteHeader(entry.node->cte_name, cols, entry.materialized, dialect, indent) << "\n";
 			// Feldera validates projection names before applying positional CTE aliases.
-			const bool name_outputs = dialect == SqlDialect::FELDERA && dynamic_cast<ProjectNode *>(entry.node);
+			const bool name_outputs = dialect == SqlDialect::FELDERA && dynamic_cast<const ProjectNode *>(entry.node);
 			out << Body(i, indent + INDENT_WIDTH, name_outputs ? cols : vector<string>());
 			out << "\n" << pad << (n + 1 < definitions.size() ? "),\n" : ")\n");
 		}
@@ -1143,35 +1090,10 @@ void CheckLptsSqlNesting(const string &sql) {
 }
 
 //------------------------------------------------------------------------------
-// ToQuery() implementations for each IR node type.
-// Each returns the SQL fragment for its CTE body (the part inside AS (...)).
+// Statement and CTE bodies.
 //------------------------------------------------------------------------------
 
-/// FinalReadNode: the closing SELECT that renames CTE columns back to their
-/// original names (e.g. "SELECT t2_name AS name FROM projection_2").
-string FinalReadNode::ToQuery(SqlDialect dialect) {
-	const size_t col_count = final_column_list.size();
-	if (child_cte_column_list.size() != col_count) {
-		throw InternalException("LPTS: Size mismatch between column lists");
-	}
-	vector<string> merged_list;
-	// Assign the final column names to the CTE column names. Format: "cte_col AS final_col".
-	merged_list.reserve(col_count);
-	for (size_t i = 0; i < final_column_list.size(); ++i) {
-		string final_name = DialectQuoteIdent(final_column_list[i], dialect);
-		// A redundant "x AS x" (when the column already matches the final name) is collapsed
-		// globally in CteList::ToQuery via SwallowSelfAlias.
-		merged_list.emplace_back(child_cte_column_list[i] + " AS " + final_name);
-	}
-	std::ostringstream sql_str;
-	sql_str << "SELECT ";
-	sql_str << VecToSeparatedList(std::move(merged_list));
-	sql_str << " FROM ";
-	sql_str << child_cte_name;
-	return sql_str.str();
-}
-
-string InsertNode::ToQuery(SqlDialect dialect) {
+string InsertNode::ToQuery(const string &child_cte_name, SqlDialect dialect) const {
 	stringstream insert_str;
 	insert_str << "INSERT ";
 	switch (action_type) {
@@ -1210,31 +1132,6 @@ string InsertNode::ToQuery(SqlDialect dialect) {
 	return insert_str.str();
 }
 
-string CteNode::ToCteQuery(SqlDialect dialect) {
-	std::ostringstream cte_str;
-	cte_str << cte_name;
-	if (!cte_column_list.empty()) {
-		cte_str << " (";
-		cte_str << VecToSeparatedList(cte_column_list);
-		cte_str << ")";
-	}
-	cte_str << (materialized && SupportsMaterializedCte(dialect) ? " AS MATERIALIZED (" : " AS (");
-	cte_str << this->ToQuery(dialect);
-	cte_str << ")";
-	return cte_str.str();
-}
-
-bool CteNode::SelectListAndTail(SqlDialect dialect, vector<string> &items, string &tail, bool &distinct) const {
-	SelectParts p;
-	if (!BuildSelectParts(dialect, p)) {
-		return false;
-	}
-	items = p.select_exprs;
-	distinct = p.distinct;
-	tail = RenderTail(p, dialect);
-	return true;
-}
-
 vector<string> GetNode::CteReads(SqlDialect dialect) const {
 	if (is_cte_ref) {
 		return {table_name};
@@ -1245,41 +1142,39 @@ vector<string> GetNode::CteReads(SqlDialect dialect) const {
 	return {};
 }
 
-string GetNode::ToQuery(SqlDialect dialect) {
-	std::ostringstream get_str;
-	get_str << "SELECT ";
-	if (column_names.empty()) {
-		get_str << "*";
-	} else if (GetNodeColumnsAreExpressions(table_name)) {
-		get_str << VecToSeparatedList(column_names);
-	} else {
-		get_str << VecToSeparatedList(RenderGetSelectColumns(column_names, column_is_expression, dialect));
+CteBody GetNode::BuildBody(SqlDialect dialect) const {
+	SelectParts parts;
+	// A dummy scan or a pushed-down struct extraction supplies expressions instead of identifiers.
+	parts.select_exprs.reserve(column_names.size());
+	const bool dummy_scan = table_name == "(SELECT 1)";
+	for (idx_t i = 0; i < column_names.size(); i++) {
+		const bool raw = dummy_scan || (i < column_is_expression.size() && column_is_expression[i]);
+		parts.select_exprs.push_back(raw ? column_names[i] : DialectQuoteIdent(column_names[i], dialect));
 	}
-	get_str << " FROM ";
+	auto &source = parts.from.sql;
 	if (!catalog.empty()) {
-		// Fully-qualified: catalog.schema.table (DuckDB / Spark dialect)
-		get_str << DialectQualifiedTableName(catalog, schema_path, table_name, dialect)
-		        << RenderSnapshotSuffix(snapshot.get(), dialect);
+		source = DialectQualifiedTableName(catalog, schema_path, table_name, dialect) +
+		         RenderSnapshotSuffix(snapshot.get(), dialect);
 	} else if (snapshot) {
-		get_str << DialectQuoteIdent(table_name, dialect) << RenderSnapshotSuffix(snapshot.get(), dialect);
+		source = DialectQuoteIdent(table_name, dialect) + RenderSnapshotSuffix(snapshot.get(), dialect);
 	} else {
 		// A TABLE-argument function: the child CTE is the function's argument, not a lateral input.
 		const size_t table_arg_pos = table_name.find("%LPTS_TABLE_ARG%");
 		if (table_arg_pos != string::npos && !input_cte_name.empty()) {
 			string fn = table_name;
 			fn.replace(table_arg_pos, string("%LPTS_TABLE_ARG%").size(), "(SELECT * FROM " + input_cte_name + ")");
-			get_str << fn;
+			source = std::move(fn);
 		} else {
 			if (!input_cte_name.empty()) {
-				get_str << input_cte_name << ", ";
+				source = input_cte_name + ", ";
 			}
 			// Unqualified: table function or simple table name
-			get_str << table_name;
+			source += table_name;
 		}
 		// For table functions, add column aliases so renamed columns resolve correctly.
 		// Skip for DuckLake functions — the _tf alias mismatches when virtual columns
 		// (snapshot_id, rowid) are in the SELECT but not in the function's output schema.
-		if (table_name.find('(') != string::npos && table_name != "(SELECT 1)" && !column_names.empty() &&
+		if (table_name.find('(') != string::npos && !dummy_scan && !column_names.empty() &&
 		    table_name.find("ducklake_table_") == string::npos) {
 			vector<string> table_function_columns;
 			if (!table_function_alias.empty()) {
@@ -1296,94 +1191,31 @@ string GetNode::ToQuery(SqlDialect dialect) {
 					table_function_columns.push_back(DialectQuoteIdent(column_names[i], dialect));
 				}
 			}
-			get_str << " _tf(" << VecToSeparatedList(table_function_columns) << ")";
+			source += " _tf(" + VecToSeparatedList(table_function_columns) + ")";
 		}
 	}
+	// Only plain scans with explicit columns can be positionally aliased and inlined.
+	if (!column_names.empty() && input_cte_name.empty() && table_name.find('(') == string::npos) {
+		parts.from.is_cte = is_cte_ref;
+		parts.where_conds = table_filters;
+		return parts;
+	}
+	string sql = "SELECT " + (column_names.empty() ? "*" : VecToSeparatedList(parts.select_exprs)) + " FROM " + source;
 	if (!table_filters.empty()) {
-		get_str << " WHERE ";
-		get_str << VecToSeparatedList(table_filters, " AND ");
+		sql += " WHERE " + VecToSeparatedList(table_filters, " AND ");
 	}
-	return get_str.str();
-}
-
-bool GetNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	// Only the simple physical-table case (explicit columns, no table function / "(SELECT 1)" /
-	// table-function input CTE). Everything else keeps GetNode::ToQuery's single-line rendering.
-	if (column_names.empty() || GetNodeColumnsAreExpressions(table_name) || !input_cte_name.empty() ||
-	    table_name.find('(') != string::npos) {
-		return false;
-	}
-	out.select_exprs = RenderGetSelectColumns(column_names, column_is_expression, dialect);
-	out.from.sql = catalog.empty() ? (snapshot ? DialectQuoteIdent(table_name, dialect) : table_name)
-	                               : DialectQualifiedTableName(catalog, schema_path, table_name, dialect);
-	out.from.sql += RenderSnapshotSuffix(snapshot.get(), dialect);
-	out.from.is_cte = is_cte_ref;
-	out.where_conds = table_filters; // already complete conditions; the renderer wraps each in parens
-	return true;
-}
-
-bool FilterNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	// Use explicit column list so COLUMN_LIFETIME projection_map pruning is
-	// respected: SELECT * would expose more columns than the CTE header declares.
-	out.select_exprs = cte_column_list;
-	out.from = {child_cte_name, true};
-	out.where_conds = conditions;
-	return true;
-}
-
-string FilterNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
-}
-
-bool ProjectNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	if (column_names.empty()) {
-		return false; // SELECT * — cannot positionally alias.
-	}
-	out.select_exprs = column_names;
-	out.from = {child_cte_name, true};
-	return true;
+	return sql;
 }
 
 vector<string> ProjectNode::CteReads(SqlDialect dialect) const {
 	return {child_cte_name};
 }
 
-string ProjectNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	if (SelectListAndTail(dialect, items, tail, distinct)) {
-		return "SELECT " + VecToSeparatedList(items) + tail;
+CteBody ProjectNode::BuildBody(SqlDialect) const {
+	if (column_names.empty()) {
+		return "SELECT * FROM " + child_cte_name;
 	}
-	return "SELECT * FROM " + child_cte_name;
-}
-
-bool AggregateNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	out.select_exprs.reserve(group_by_columns.size() + aggregate_expressions.size());
-	for (const auto &g : group_by_columns) {
-		out.select_exprs.push_back(g);
-	}
-	for (const auto &a : aggregate_expressions) {
-		out.select_exprs.push_back(a);
-	}
-	out.from = {child_cte_name, true};
-	out.group_by = group_by_clause;
-	return true;
-}
-
-string AggregateNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
+	return SelectParts(child_cte_name, column_names);
 }
 
 string JoinNode::SparkBroadcastHint(SqlDialect dialect) const {
@@ -1416,7 +1248,25 @@ vector<string> JoinNode::CteReads(SqlDialect dialect) const {
 	return {left_cte_name, right_cte_name};
 }
 
-string JoinNode::ToQuery(SqlDialect dialect) {
+CteBody JoinNode::BuildBody(SqlDialect dialect) const {
+	if (mark_expression.empty() && !is_asof) {
+		switch (join_type) {
+		case JoinType::INNER:
+		case JoinType::LEFT:
+		case JoinType::RIGHT:
+		case JoinType::OUTER:
+		case JoinType::SEMI:
+		case JoinType::ANTI: {
+			SelectParts parts(left_cte_name, select_expressions.empty() ? cte_column_list : select_expressions);
+			parts.select_hint = SparkBroadcastHint(dialect);
+			parts.join = SelectJoin {{right_cte_name, true}, join_type, JoinConditionsToSQL(join_conditions)};
+			return parts;
+		}
+		default:
+			break;
+		}
+	}
+
 	if (is_asof) {
 		RequireDuckDBDialect(dialect, "JoinNode", "ASOF JOIN");
 		if (join_type != JoinType::INNER && join_type != JoinType::LEFT) {
@@ -1448,13 +1298,6 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 	// NULL semantics mirror PhysicalJoin::ConstructMarkJoinResult: a NULL in any LHS key → NULL (this
 	// overrides a match); else found → TRUE; else a NULL in any RHS key → NULL; else FALSE.
 	if (!mark_expression.empty() && UsesDisjunctiveMembership()) {
-		auto or_list = [](const vector<string> &items) {
-			string out;
-			for (size_t i = 0; i < items.size(); i++) {
-				out += (i ? " OR " : "") + items[i];
-			}
-			return out;
-		};
 		vector<string> lhs_nulls, rhs_nulls;
 		for (const auto &l : mark_membership_lhs) {
 			lhs_nulls.push_back("(" + l + ") IS NULL");
@@ -1462,11 +1305,12 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 		for (const auto &r : mark_membership_rhs) {
 			rhs_nulls.push_back("(" + r + ") IS NULL");
 		}
-		const string matched =
-		    "EXISTS (SELECT 1 FROM " + right_cte_name + " WHERE " + or_list(mark_membership_comparisons) + ")";
-		const string rhs_has_null = "EXISTS (SELECT 1 FROM " + right_cte_name + " WHERE " + or_list(rhs_nulls) + ")";
-		const string mark = "CASE WHEN " + or_list(lhs_nulls) + " THEN NULL WHEN " + matched + " THEN TRUE WHEN " +
-		                    rhs_has_null + " THEN NULL ELSE FALSE END";
+		const string matched = "EXISTS (SELECT 1 FROM " + right_cte_name + " WHERE " +
+		                       VecToSeparatedList(mark_membership_comparisons, " OR ") + ")";
+		const string rhs_has_null =
+		    "EXISTS (SELECT 1 FROM " + right_cte_name + " WHERE " + VecToSeparatedList(rhs_nulls, " OR ") + ")";
+		const string mark = "CASE WHEN " + VecToSeparatedList(lhs_nulls, " OR ") + " THEN NULL WHEN " + matched +
+		                    " THEN TRUE WHEN " + rhs_has_null + " THEN NULL ELSE FALSE END";
 		vector<string> select_cols(cte_column_list.begin(), cte_column_list.end() - 1);
 		select_cols.push_back(mark);
 		return "SELECT " + VecToSeparatedList(select_cols) + " FROM " + left_cte_name;
@@ -1507,12 +1351,8 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 		select_cols.assign(cte_column_list.begin(), cte_column_list.end() - 1);
 		select_cols.push_back(use_match_sentinel ? "(" + right_cte_name + "._lpts_matched IS NOT NULL)"
 		                                         : mark_expression);
-		join_str << "SELECT " << hint;
-		join_str << VecToSeparatedList(select_cols) << " FROM ";
-	} else {
-		join_str << "SELECT " << hint;
-		join_str << VecToSeparatedList(select_cols) << " FROM ";
 	}
+	join_str << "SELECT " << hint << VecToSeparatedList(select_cols) << " FROM ";
 	// RIGHT_SEMI / RIGHT_ANTI: the preserved (output) side is the RIGHT CTE.
 	// Emit as "right SEMI/ANTI JOIN left" so the preserved side is on the left in SQL.
 	// cte_column_list already contains only the preserved side's columns (from GetColumnBindings).
@@ -1572,59 +1412,16 @@ string JoinNode::ToQuery(SqlDialect dialect) {
 	return join_str.str();
 }
 
-bool JoinNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	// MARK→LEFT, RIGHT_SEMI/ANTI, ASOF and SINGLE joins have bespoke rendering (SINGLE deduplicates its
-	// RHS in ToQuery) — keep those.
-	if (!mark_expression.empty() || is_asof || join_type == JoinType::RIGHT_SEMI || join_type == JoinType::RIGHT_ANTI ||
-	    join_type == JoinType::SINGLE) {
-		return false;
-	}
-	switch (join_type) {
-	case JoinType::INNER:
-	case JoinType::LEFT:
-	case JoinType::RIGHT:
-	case JoinType::OUTER:
-	case JoinType::SEMI:
-	case JoinType::ANTI:
-		break;
-	default:
-		return false;
-	}
-	out.select_hint = SparkBroadcastHint(dialect);
-	out.select_exprs = select_expressions.empty() ? cte_column_list : select_expressions;
-	out.from = {left_cte_name, true};
-	out.join = SelectJoin {{right_cte_name, true}, join_type, JoinConditionsToSQL(join_conditions)};
-	return true;
-}
-
 vector<string> PositionalJoinNode::CteReads(SqlDialect dialect) const {
 	return {left_cte_name, right_cte_name};
 }
 
-string PositionalJoinNode::ToQuery(SqlDialect dialect) {
+CteBody PositionalJoinNode::BuildBody(SqlDialect dialect) const {
 	RequireDuckDBDialect(dialect, "PositionalJoinNode", "POSITIONAL JOIN");
 	std::ostringstream join_str;
 	join_str << "SELECT " << VecToSeparatedList(cte_column_list) << " FROM ";
 	join_str << left_cte_name << " POSITIONAL JOIN " << right_cte_name;
 	return join_str.str();
-}
-
-bool SampleNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	out.select_exprs = cte_column_list;
-	out.from.sql = child_cte_name + " USING SAMPLE " + sample_clause;
-	out.additional_cte_reads.push_back(child_cte_name);
-	return true;
-}
-
-string SampleNode::ToQuery(SqlDialect dialect) {
-	RequireDuckDBDialect(dialect, "SampleNode", "USING SAMPLE");
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
 }
 
 SelectParts UnionNode::Branch::BuildSelectParts(idx_t arity) const {
@@ -1648,35 +1445,17 @@ vector<string> UnionNode::CteReads(SqlDialect dialect) const {
 	return reads;
 }
 
-string UnionNode::ToQuery(SqlDialect dialect) {
+CteBody UnionNode::BuildBody(SqlDialect dialect) const {
 	return RenderUnion(*this, 0, [](const SelectParts &parts, idx_t) {
 		return "SELECT " + VecToSeparatedList(parts.select_exprs) + " FROM " + parts.from.sql;
 	});
-}
-
-vector<string> ExceptNode::CteReads(SqlDialect dialect) const {
-	return {left_cte_name, right_cte_name};
-}
-
-string ExceptNode::ToQuery(SqlDialect dialect) {
-	std::ostringstream except_str;
-	except_str << "SELECT * FROM ";
-	except_str << left_cte_name;
-	if (is_except_all) {
-		except_str << " EXCEPT ALL ";
-	} else {
-		except_str << " EXCEPT ";
-	}
-	except_str << "SELECT * FROM ";
-	except_str << right_cte_name;
-	return except_str.str();
 }
 
 vector<string> CteSetOperationNode::CteReads(SqlDialect dialect) const {
 	return {left_cte_name, right_cte_name};
 }
 
-string CteSetOperationNode::ToQuery(SqlDialect dialect) {
+CteBody CteSetOperationNode::BuildBody(SqlDialect dialect) const {
 	vector<string> left_columns = left_select_columns;
 	vector<string> right_columns = right_select_columns;
 	if (dialect == SqlDialect::DUCKDB) {
@@ -1701,111 +1480,24 @@ string CteSetOperationNode::ToQuery(SqlDialect dialect) {
 	return setop_str.str();
 }
 
-bool OrderNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	// Use explicit column list so COLUMN_LIFETIME projection_map pruning is
-	// respected: SELECT * would expose more columns than the CTE header declares.
-	out.select_exprs = cte_column_list;
-	out.from = {child_cte_name, true};
-	out.order_items = order_items;
-	return true;
-}
-
-string OrderNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
-}
-
-bool LimitNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	out.select_exprs = cte_column_list;
-	out.from = {child_cte_name, true};
-	if (!limit_str.empty()) {
-		if (limit_needs_child_scalar) {
-			out.additional_cte_reads.push_back(child_cte_name);
-		}
-		out.limit =
-		    limit_needs_child_scalar ? ("(SELECT first(" + limit_str + ") FROM " + child_cte_name + ")") : limit_str;
-		if (is_percentage) {
-			out.limit += " %";
-		}
-	}
-	if (!offset_str.empty()) {
-		if (offset_needs_child_scalar) {
-			out.additional_cte_reads.push_back(child_cte_name);
-		}
-		out.offset =
-		    offset_needs_child_scalar ? ("(SELECT first(" + offset_str + ") FROM " + child_cte_name + ")") : offset_str;
-	}
-	return true;
-}
-
-string LimitNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
-}
-
-bool TopNNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	out.select_exprs = cte_column_list;
-	out.from = {child_cte_name, true};
-	out.order_items = order_items;
-	if (limit > 0) {
-		out.limit = std::to_string(limit);
-	}
-	if (offset > 0) {
-		out.offset = std::to_string(offset);
-	}
-	return true;
-}
-
-string TopNNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT " + VecToSeparatedList(items) + tail;
-}
-
-bool DistinctNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	// DISTINCT ON renders as a row_number() subquery + filter (see ToQuery), which is not a plain SELECT
-	// block, so it cannot be fused into a parent SELECT.
-	if (is_distinct_on) {
-		return false;
-	}
-	out.distinct = true;
-	out.select_exprs = cte_column_list;
-	out.from = {child_cte_name, true};
-	return true;
-}
-
 vector<string> DistinctNode::CteReads(SqlDialect dialect) const {
 	return {child_cte_name};
 }
 
-string DistinctNode::ToQuery(SqlDialect dialect) {
+CteBody DistinctNode::BuildBody(SqlDialect dialect) const {
 	if (is_distinct_on && !distinct_on_targets.empty()) {
 		return BuildDistinctOnQuery(cte_column_list, distinct_on_targets, distinct_on_orders, child_cte_name);
 	}
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	return "SELECT DISTINCT " + VecToSeparatedList(items) + tail;
+	SelectParts parts(child_cte_name, cte_column_list);
+	parts.distinct = true;
+	return parts;
 }
 
 vector<string> DelimGetNode::CteReads(SqlDialect dialect) const {
 	return {source_cte_name};
 }
 
-string DelimGetNode::ToQuery(SqlDialect dialect) {
+CteBody DelimGetNode::BuildBody(SqlDialect dialect) const {
 	std::ostringstream s;
 	s << "SELECT DISTINCT ";
 	if (source_cols.empty()) {
@@ -1817,39 +1509,13 @@ string DelimGetNode::ToQuery(SqlDialect dialect) {
 	return s.str();
 }
 
-bool MergedSelectNode::BuildSelectParts(SqlDialect dialect, SelectParts &out) const {
-	(void)dialect;
-	out.select_exprs = select_exprs; // raw expressions; the output names live in cte_column_list
-	out.from = from;
-	out.where_conds = where_conditions;
-	out.having_conds = having_conditions;
-	out.group_by = group_by_text;
-	out.order_items = order_items;
-	out.limit = limit_str;
-	out.offset = offset_str;
-	return true;
-}
-
-string MergedSelectNode::ToQuery(SqlDialect dialect) {
-	vector<string> items;
-	string tail;
-	bool distinct;
-	SelectListAndTail(dialect, items, tail, distinct);
-	vector<string> aliased;
-	aliased.reserve(items.size());
-	for (size_t i = 0; i < items.size(); i++) {
-		aliased.push_back(items[i] + " AS " + cte_column_list[i]);
-	}
-	return "SELECT " + VecToSeparatedList(aliased) + tail;
-}
-
 vector<string> RecursiveCteNode::CteReads(SqlDialect dialect) const {
 	auto reads = recursive_reads;
 	reads.push_back(anchor_cte_name);
 	return reads;
 }
 
-string RecursiveCteNode::ToQuery(SqlDialect dialect) {
+CteBody RecursiveCteNode::BuildBody(SqlDialect dialect) const {
 	string union_kw = union_all ? "\nUNION ALL\n" : "\nUNION\n";
 	return "SELECT " + VecToSeparatedList(anchor_cols) + " FROM " + anchor_cte_name + union_kw + "(" +
 	       recursive_step_sql + ")";
@@ -1858,14 +1524,11 @@ string RecursiveCteNode::ToQuery(SqlDialect dialect) {
 /// Serialize the entire CTE list into a SQL string.
 /// Output format: WITH cte_0(...) AS (...), cte_1(...) AS (...), ... SELECT ...;
 string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout) {
-	// Override final column aliases if output_names are provided
-	if (!output_names.empty()) {
-		auto *fr = dynamic_cast<FinalReadNode *>(final_node.get());
-		if (fr) {
-			for (size_t i = 0; i < output_names.size() && i < fr->final_column_list.size(); i++) {
-				if (!output_names[i].empty()) {
-					fr->final_column_list[i] = output_names[i];
-				}
+	auto *fr = std::get_if<FinalReadNode>(&final_node);
+	if (fr && !output_names.empty()) {
+		for (size_t i = 0; i < output_names.size() && i < fr->final_column_list.size(); i++) {
+			if (!output_names[i].empty()) {
+				fr->final_column_list[i] = output_names[i];
 			}
 		}
 	}
@@ -1883,24 +1546,9 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	unordered_set<string> reused_ctes;
 	const bool deduplicate = dialect == SqlDialect::DUCKDB && plan_is_repeatable && !has_recursive_cte;
 	for (auto &node : nodes) {
-		SelectParts parts;
-		const bool has_select_parts = node->BuildSelectParts(dialect, parts);
-		string body;
-		if (!has_select_parts) {
-			body = node->ToQuery(dialect);
-		}
-
-		const bool eligible = deduplicate && !node->materialized;
-		if (eligible) {
-			string signature;
-			if (has_select_parts) {
-				SelectParts canonical_parts = parts;
-				RenameParts(canonical_parts, canonical_replacements, dialect);
-				signature = BuildReuseSignature(*node, std::move(canonical_parts), dialect);
-			} else {
-				// Constant scans and other nodes with bespoke SQL still have repeatable bodies.
-				signature = BuildReuseSignature(*node, body);
-			}
+		PreparedCte entry {node.get(), node->materialized, node->BuildBody(dialect), {}};
+		if (deduplicate && !node->materialized) {
+			auto signature = BuildReuseSignature(entry, canonical_replacements, dialect);
 			auto match = signature_to_prepared.find(signature);
 			if (match != signature_to_prepared.end()) {
 				auto &representative = *prepared[match->second].node;
@@ -1917,18 +1565,14 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 
 				// Keep the consumer-visible relation and column identities distinct. A positional alias CTE avoids
 				// turning a parent join into an ambiguous self-join while still sharing the expensive producer.
-				SelectParts alias_parts;
-				alias_parts.select_exprs = representative.cte_column_list;
-				alias_parts.from = {representative.cte_name, true};
-				PreparedCte alias {
-				    node.get(), true, false, std::move(alias_parts), string(), {{representative.cte_name, true}}};
-				prepared.push_back(std::move(alias));
+				entry.body = SelectParts(representative.cte_name, representative.cte_column_list);
+				entry.reads.push_back({representative.cte_name, true});
+				prepared.push_back(std::move(entry));
 				continue;
 			}
 			signature_to_prepared.emplace(signature, prepared.size());
 		}
 
-		PreparedCte entry {node.get(), has_select_parts, node->materialized, std::move(parts), std::move(body), {}};
 		entry.reads = CollectCteReads(entry, dialect);
 		prepared.push_back(std::move(entry));
 
@@ -1939,18 +1583,11 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 		}
 	}
 
-	auto *fr = dynamic_cast<FinalReadNode *>(final_node.get());
-	string final_child_name;
-	vector<string> final_child_columns;
+	D_ASSERT(!nodes.empty());
+	const auto &final_child_name = nodes.back()->cte_name;
 	string final_reference_sql;
-	if (fr) {
-		final_child_name = fr->ChildCteName();
-		final_child_columns = fr->ChildCteColumnList();
-	} else {
-		if (auto *insert = dynamic_cast<const InsertNode *>(final_node.get())) {
-			final_child_name = insert->ChildCteName();
-		}
-		final_reference_sql = final_node->ToQuery(dialect);
+	if (!fr) {
+		final_reference_sql = std::get<InsertNode>(final_node).ToQuery(final_child_name, dialect);
 	}
 
 	if (!reused_ctes.empty()) {
@@ -2033,14 +1670,14 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	// Inline the last CTE as the final SELECT when possible: instead of emitting it as a CTE and
 	// then a redundant closing "SELECT ... FROM <last_cte>", turn its body into the result (with its
 	// output columns aliased to the user-facing names). Only when the final node is a FinalReadNode
-	// whose child is the last CTE and that CTE renders as a plain SELECT (BuildSelectParts succeeds).
+	// whose child is the last CTE and that CTE renders as a plain SELECT.
 	SelectParts last_parts;
 	const bool inline_last = fr && !prepared.empty() && !prepared.back().materialized &&
-	                         prepared.back().node->cte_name == final_child_name && prepared.back().has_select_parts &&
+	                         prepared.back().node->cte_name == final_child_name && prepared.back().Select() &&
 	                         (!scope_queries || scopes.Definitions(QueryScopes::Body(prepared.size() - 1)).empty());
 	if (inline_last) {
 		scopes.InlineFinal();
-		last_parts = prepared.back().select_parts;
+		last_parts = *prepared.back().Select();
 		if (last_parts.select_exprs.size() > fr->final_column_list.size()) {
 			last_parts.select_exprs.resize(fr->final_column_list.size());
 		}
@@ -2095,8 +1732,9 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	} else if (fr) {
 		// Closing "SELECT <child col> AS <user name> FROM <last cte>".
 		SelectParts p;
-		for (const auto &c : final_child_columns) {
-			p.select_exprs.push_back(SubstituteColumnTokens(c, rename, dialect));
+		const auto &columns = nodes.back()->cte_column_list;
+		for (idx_t i = 0; i < fr->final_column_list.size(); i++) {
+			p.select_exprs.push_back(SubstituteColumnTokens(columns[i], rename, dialect));
 		}
 		p.from = {final_child_name, true};
 		out << RenderSelectPretty(p, fr->final_column_list, 0, dialect);
