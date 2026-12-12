@@ -314,6 +314,20 @@ FROM lpts_query($$SELECT [id::DOUBLE] AS k, [s, NULL] AS y FROM like_rows_trino$
 ----
 true
 
+# Trino has no 128-bit integer: a HUGEINT whose values fit 38 digits is the exact DECIMAL(38,0); a source that may
+# need the 39th digit is refused.
+query I
+SELECT contains(sql, 'CAST(id AS DECIMAL(38,0))') AND contains(sql, 'CAST(NULL AS DECIMAL(38,0))')
+   AND contains(sql, 'CAST(5 AS DECIMAL(38,0))') AND NOT contains(upper(sql), 'HUGEINT')
+FROM lpts_query($$SELECT CAST(id AS HUGEINT), NULL::HUGEINT, 5::HUGEINT FROM like_rows_trino$$);
+----
+true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT CAST(s AS HUGEINT) FROM like_rows_trino$$);
+----
+LPTS_UNSUPPORTED_TYPE
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

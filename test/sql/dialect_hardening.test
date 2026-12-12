@@ -74,9 +74,10 @@ SELECT sql FROM lpts_query('SELECT list_contains(vals, 2) FROM users');
 ----
 LPTS_UNSUPPORTED_FUNCTION
 
-# Non-DuckDB dialects should reject unsupported DuckDB cast target types.
+# Non-DuckDB dialects should reject unsupported DuckDB cast target types. PostgreSQL writes a HUGEINT as
+# DECIMAL(38,0) only when the source fits 38 digits, so a VARCHAR source stays refused.
 statement error
-SELECT sql FROM lpts_query('SELECT CAST(id AS HUGEINT) FROM users');
+SELECT sql FROM lpts_query('SELECT CAST(name AS HUGEINT) FROM users');
 ----
 LPTS_UNSUPPORTED_TYPE
 

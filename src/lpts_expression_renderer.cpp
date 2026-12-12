@@ -433,7 +433,13 @@ static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
 	return type.ToString();
 }
 
-static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
+// Spark, Trino and PostgreSQL have no 128-bit integer; each writes DuckDB's HUGEINT as the exact DECIMAL(38,0), and
+// refuses where a value may need HUGEINT's 39th digit.
+static bool UsesDecimal38ForHugeint(SqlDialect dialect) {
+	return dialect == SqlDialect::SPARK || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES;
+}
+
+static bool CanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
 	switch (source_type.id()) {
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
@@ -445,9 +451,9 @@ static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_ty
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::DECIMAL:
 	case LogicalTypeId::SQLNULL:
-		// Every value in these source domains fits in Spark's exact DECIMAL(38,0).
+		// Every value in these source domains fits in the exact DECIMAL(38,0).
 		// Do not apply this to HUGEINT itself: DuckDB's signed 128-bit range needs
-		// 39 decimal digits, while Spark DECIMAL is capped at precision 38.
+		// 39 decimal digits, while DECIMAL(38,0) is capped at precision 38.
 		return true;
 	default:
 		return false;
@@ -468,7 +474,7 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		if (value.type().id() == LogicalTypeId::SQLNULL) {
 			return "NULL";
 		}
-		if (dialect == SqlDialect::SPARK && value.type().id() == LogicalTypeId::HUGEINT) {
+		if (UsesDecimal38ForHugeint(dialect) && value.type().id() == LogicalTypeId::HUGEINT) {
 			return "CAST(NULL AS DECIMAL(38,0))";
 		}
 		if (dialect == SqlDialect::BIGQUERY &&
@@ -522,14 +528,14 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::HUGEINT:
-		if (dialect == SqlDialect::SPARK) {
+		if (UsesDecimal38ForHugeint(dialect)) {
 			const string integer = value.ToString();
 			const idx_t digits = !integer.empty() && integer[0] == '-' ? integer.size() - 1 : integer.size();
 			if (digits <= 38) {
 				return "CAST(" + integer + " AS DECIMAL(38,0))";
 			}
 			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", value.type().ToString(), "BOUND_CONSTANT",
-			                        "the HUGEINT constant needs 39 digits, beyond Spark DECIMAL(38,0)");
+			                        "the HUGEINT constant needs 39 digits, beyond DECIMAL(38,0)");
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::VARCHAR:
@@ -1754,14 +1760,14 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			}
 			expr_str << (BoundCastExpression::IsTryCast(cast_expr) ? "TRY_CAST(" : "CAST(");
 			expr_str << ExpressionToAliasedString(cast_child);
-			if (dialect == SqlDialect::SPARK && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT &&
-			    SparkCanRepresentHugeintCastAsDecimal38(cast_child.GetReturnType())) {
+			if (UsesDecimal38ForHugeint(dialect) && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT &&
+			    CanRepresentHugeintCastAsDecimal38(cast_child.GetReturnType())) {
 				expr_str << " AS DECIMAL(38,0))";
-			} else if (dialect == SqlDialect::SPARK && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT) {
+			} else if (UsesDecimal38ForHugeint(dialect) && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT) {
 				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", cast_expr.GetReturnType().ToString(),
 				                        "BOUND_CAST",
 				                        "source type " + cast_child.GetReturnType().ToString() +
-				                            " may use DuckDB HUGEINT's 39-digit range, beyond Spark DECIMAL(38,0)");
+				                            " may use DuckDB HUGEINT's 39-digit range, beyond DECIMAL(38,0)");
 			} else {
 				expr_str << " AS " + RenderCastTargetType(cast_expr.GetReturnType(), dialect) + ")";
 			}
