@@ -465,7 +465,7 @@ static unique_ptr<LogicalOperator> LptsOptimizePlan(ClientContext &context, Bind
 ///     function calls. ExpressionToAliasedString() strips these wrappers transparently.
 ///   - COLUMN_LIFETIME: sets projection_map on LogicalFilter, LogicalOrder, and
 ///     LogicalComparisonJoin to prune columns no longer referenced above those nodes.
-///     FilterNode and OrderNode handle this by using an explicit SELECT column list
+///     Filter and order CTEs handle this by using an explicit SELECT column list
 ///     instead of SELECT *, so the CTE header column count always matches the body.
 ///   - REORDER_FILTER: only reorders expressions inside LogicalFilter nodes — safe.
 ///   - JOIN_FILTER_PUSHDOWN: attaches runtime dynamic filters to join/scan nodes; disabled

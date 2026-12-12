@@ -7,10 +7,7 @@ namespace duckdb {
 //==============================================================================
 // AstFlattener — Phase 2 helper
 //
-// Walks the AST in post-order and produces a flat CteList that is identical
-// as CTE node objects that can be serialized to SQL.
-//
-// Each AstNode type maps to a specific CteNode type. CTE names are assigned
+// Walks the AST in post-order and produces an ordered CteList. Names are assigned
 // using a monotonically increasing counter, in the form t{N}_{operator}
 // (t0_scan, t1_filter, t2_projection, t3_block, ...).
 //==============================================================================
@@ -334,7 +331,7 @@ private:
 				    !get.column_names.empty() && get.table_name.find("ducklake_table_") == string::npos) {
 					vector<string> table_function_columns;
 					if (!get.table_function_alias.empty()) {
-						// Output-ordered alias (same as GetNode::ToQuery): names every output position, so
+						// Output-ordered alias (same as GetNode::BuildBody): names every output position, so
 						// filter-only and function-derived columns (e.g. hive partition keys) stay correct.
 						for (const string &name : get.table_function_alias) {
 							table_function_columns.push_back(DialectQuoteIdent(name, dialect));
@@ -620,7 +617,7 @@ private:
 
 	//--------------------------------------------------------------------------
 	// TryFlattenMergedPipeline: fuse a maximal chain of single-child pipeline
-	// operators into ONE flat SELECT (a MergedSelectNode), instead of emitting
+	// operators into ONE flat SELECT, instead of emitting
 	// one CTE per operator.
 	//
 	// Canonical operator order, OUTER → INNER:
@@ -719,7 +716,7 @@ private:
 		// 2. Decide whether the bottom scan can be absorbed into the FROM clause. Absorb only a
 		//    simple physical table with no pushdown (DuckDB dialect): everything else (table
 		//    functions, "(SELECT 1)", ducklake, pushdown scans, other dialects) keeps
-		//    GetNode::ToQuery as the single source of truth and stays its own CTE.
+		//    GetNode::BuildBody as the single source of truth and stays its own CTE.
 		//    Compute this first, with no side effects, so the early-out below is clean.
 		const AstNode &input = *cur;
 		const AstGetNode *absorb_get = nullptr;
@@ -832,16 +829,13 @@ private:
 		}
 
 		// 3. Fold operators inner → outer, accumulating clauses and updating col_map/visible.
-		vector<string> where_conditions;
-		vector<string> having_conditions;
-		string group_by_text;
-		vector<string> order_items;
-		string limit_out;
-		string offset_out;
+		auto block = make_uniq<SelectCte>(node_count, "block", vector<string>());
+		auto &parts = block->parts;
+		parts.from = std::move(from);
 
 		if (filter_n) {
 			for (const auto &c : filter_n->conditions) {
-				where_conditions.push_back(SubstituteColumnTokens(c, col_map, dialect));
+				parts.where_conds.push_back(SubstituteColumnTokens(c, col_map, dialect));
 			}
 			// Honor COLUMN_LIFETIME pruning when the filter is the outermost op; an
 			// overlying projection would override `visible` anyway.
@@ -871,11 +865,11 @@ private:
 					return nullptr;
 				}
 			}
-			group_by_text = SubstituteColumnTokens(agg_n->group_by_clause, col_map, dialect);
+			parts.group_by = SubstituteColumnTokens(agg_n->group_by_clause, col_map, dialect);
 			unordered_map<string, string> nm;
 			vector<string> nv;
 			// Output columns are group keys first, then aggregate expressions
-			// (mirrors AggregateNode::ToQuery / AstToInlineSQL ordering).
+			// (mirrors AstToInlineSQL ordering).
 			for (size_t i = 0; i < agg_n->group_by_columns.size(); i++) {
 				nm[agg_n->cte_column_names[i]] = SubstituteColumnTokens(agg_n->group_by_columns[i], col_map, dialect);
 				nv.push_back(agg_n->cte_column_names[i]);
@@ -892,7 +886,7 @@ private:
 			// HAVING sits directly above the aggregate, so its conditions reference the aggregate's
 			// output columns — fold them with the post-aggregate map.
 			for (const auto &c : having_n->conditions) {
-				having_conditions.push_back(SubstituteColumnTokens(c, col_map, dialect));
+				parts.having_conds.push_back(SubstituteColumnTokens(c, col_map, dialect));
 			}
 			if (!having_n->projection_map.empty()) {
 				vector<string> pruned;
@@ -932,30 +926,25 @@ private:
 		}
 		if (order_n) {
 			for (const auto &it : order_n->order_items) {
-				order_items.push_back(SubstituteColumnTokens(it, col_map, dialect));
+				parts.order_items.push_back(SubstituteColumnTokens(it, col_map, dialect));
 			}
 		}
 		if (limit_n) {
-			limit_out = limit_n->limit_str + (limit_n->is_percentage ? " %" : "");
-			offset_out = limit_n->offset_str;
+			parts.limit = limit_n->limit_str + (limit_n->is_percentage ? " %" : "");
+			parts.offset = limit_n->offset_str;
 		}
 
-		// 4. Build the final SELECT list and the merged node.
-		vector<string> select_exprs;
-		select_exprs.reserve(visible.size());
-		for (const auto &col : visible) {
+		// 4. Bind the folded expressions to their visible output names.
+		LPTS_DEBUG_PRINT("[LPTS-CTE] MergedSelect: " + block->cte_name + " n_ops=" + std::to_string(n_ops) + " from='" +
+		                 parts.from.sql + "'");
+		node_count++;
+		block->cte_column_list = std::move(visible);
+		parts.select_exprs.reserve(block->cte_column_list.size());
+		for (const auto &col : block->cte_column_list) {
 			auto it = col_map.find(col);
-			// Raw expression; MergedSelectNode aliases it to the output name (cte_column_list = visible),
-			// and a redundant "x AS x" is collapsed globally via SwallowSelfAlias.
-			select_exprs.push_back((it != col_map.end()) ? it->second : col);
+			parts.select_exprs.push_back(it != col_map.end() ? it->second : col);
 		}
-		const size_t my_index = node_count++;
-		LPTS_DEBUG_PRINT("[LPTS-CTE] MergedSelect: block_" + std::to_string(my_index) +
-		                 " n_ops=" + std::to_string(n_ops) + " from='" + from.sql + "'");
-		return make_uniq<MergedSelectNode>(my_index, std::move(visible), std::move(select_exprs), std::move(from),
-		                                   std::move(where_conditions), std::move(having_conditions),
-		                                   std::move(group_by_text), std::move(order_items), std::move(limit_out),
-		                                   std::move(offset_out));
+		return block;
 	}
 
 	/// Mark a join's right (inner) side — which is always materialized in its own CTE — by appending
@@ -1181,8 +1170,8 @@ private:
 			    DialectUsesUnqualifiedTableNames(dialect) ? vector<string>() : get.schema_path;
 			string input_cte_name = children_names.empty() ? string() : children_names[0];
 			auto get_node = make_uniq<GetNode>(my_index, get.cte_column_names, catalog_out, schema_path_out,
-			                                   get.table_name, get.table_index.index, get.table_filters,
-			                                   get.column_names, input_cte_name, get.table_function_output_count);
+			                                   get.table_name, get.table_filters, get.column_names, input_cte_name,
+			                                   get.table_function_output_count);
 			get_node->table_function_alias = get.table_function_alias;
 			get_node->snapshot = get.snapshot ? get.snapshot->Copy() : nullptr;
 			get_node->column_is_expression = get.column_is_expression;
@@ -1193,11 +1182,6 @@ private:
 
 		if (type == "Filter") {
 			const AstFilterNode &filter = static_cast<const AstFilterNode &>(ast_node);
-			// Filters are pass-through operators: SELECT * keeps the child's column
-			// layout. Preserve it so a filter-rooted subtree can produce a valid
-			// FinalReadNode instead of an empty SELECT list.
-			// COLUMN_LIFETIME may set a projection_map that prunes columns at the filter; honor it so the
-			// emitted column list matches the filter's real output (otherwise pruned columns leak upward).
 			vector<string> filter_columns = children_column_lists[0];
 			if (!filter.projection_map.empty()) {
 				filter_columns.clear();
@@ -1206,26 +1190,30 @@ private:
 					filter_columns.push_back(children_column_lists[0][idx.GetIndex()]);
 				}
 			}
-			auto node =
-			    make_uniq<FilterNode>(my_index, std::move(filter_columns), children_names[0], filter.conditions);
+			auto node = make_uniq<SelectCte>(my_index, "filter", std::move(filter_columns), children_names[0]);
+			node->parts.where_conds = filter.conditions;
 			node->spark_broadcast_hint = cte_nodes.back()->spark_broadcast_hint;
-			return unique_ptr<CteNode>(std::move(node));
+			return node;
 		}
 
 		if (type == "Project") {
 			const AstProjectNode &proj = static_cast<const AstProjectNode &>(ast_node);
-			auto node = make_uniq<ProjectNode>(my_index, proj.cte_column_names, children_names[0], proj.expressions,
-			                                   proj.table_index.index);
+			auto node = make_uniq<ProjectNode>(my_index, proj.cte_column_names, children_names[0], proj.expressions);
 			node->spark_broadcast_hint = cte_nodes.back()->spark_broadcast_hint;
-			return unique_ptr<CteNode>(std::move(node));
+			return node;
 		}
 
 		if (type == "Aggregate") {
 			const AstAggregateNode &agg = static_cast<const AstAggregateNode &>(ast_node);
-			auto node = make_uniq<AggregateNode>(my_index, agg.cte_column_names, children_names[0],
-			                                     agg.group_by_columns, agg.group_by_clause, agg.aggregate_expressions);
+			auto node = make_uniq<SelectCte>(my_index, "aggregate", agg.cte_column_names);
+			node->parts.from = {children_names[0], true};
+			auto &items = node->parts.select_exprs;
+			items.reserve(agg.group_by_columns.size() + agg.aggregate_expressions.size());
+			items.insert(items.end(), agg.group_by_columns.begin(), agg.group_by_columns.end());
+			items.insert(items.end(), agg.aggregate_expressions.begin(), agg.aggregate_expressions.end());
+			node->parts.group_by = agg.group_by_clause;
 			node->spark_broadcast_hint = cte_nodes.back()->spark_broadcast_hint;
-			return unique_ptr<CteNode>(std::move(node));
+			return node;
 		}
 
 		if (type == "Join") {
@@ -1268,7 +1256,11 @@ private:
 		if (type == "Sample") {
 			const AstSampleNode &sample = static_cast<const AstSampleNode &>(ast_node);
 			const auto &cols = sample.cte_column_names.empty() ? children_column_lists[0] : sample.cte_column_names;
-			return make_uniq<SampleNode>(my_index, cols, children_names[0], sample.sample_clause);
+			auto node = make_uniq<SelectCte>(my_index, "sample", cols);
+			node->parts.select_exprs = cols;
+			node->parts.from.sql = children_names[0] + " USING SAMPLE " + sample.sample_clause;
+			node->parts.additional_cte_reads.push_back(children_names[0]);
+			return node;
 		}
 
 		if (type == "Union") {
@@ -1277,8 +1269,8 @@ private:
 				throw InternalException("LPTS UNION: missing input");
 			}
 			if (children_names.size() == 1) {
-				return make_uniq<ProjectNode>(my_index, u.cte_column_names, children_names[0], children_column_lists[0],
-				                              0);
+				return make_uniq<ProjectNode>(my_index, u.cte_column_names, children_names[0],
+				                              children_column_lists[0]);
 			}
 			auto take_branch = [&](size_t i) {
 				return UnionNode::Branch {std::move(children_names[i]), std::move(children_column_lists[i])};
@@ -1327,22 +1319,42 @@ private:
 		if (type == "Order") {
 			const AstOrderNode &o = static_cast<const AstOrderNode &>(ast_node);
 			const auto &cols = o.cte_column_names.empty() ? children_column_lists[0] : o.cte_column_names;
-			return make_uniq<OrderNode>(my_index, cols, children_names[0], o.order_items);
+			auto node = make_uniq<SelectCte>(my_index, "order", cols, children_names[0]);
+			node->parts.order_items = o.order_items;
+			return node;
 		}
 
 		if (type == "Limit") {
 			const AstLimitNode &l = static_cast<const AstLimitNode &>(ast_node);
 			const auto &cols = l.cte_column_names.empty() ? children_column_lists[0] : l.cte_column_names;
-			return make_uniq<LimitNode>(my_index, cols, children_names[0], l.limit_str, l.offset_str,
-			                            l.limit_needs_child_scalar, l.offset_needs_child_scalar, l.is_percentage);
+			auto node = make_uniq<SelectCte>(my_index, "limit", cols, children_names[0]);
+			auto &parts = node->parts;
+			auto render_bound = [&](const string &value, bool needs_child_scalar) {
+				if (value.empty() || !needs_child_scalar) {
+					return value;
+				}
+				parts.additional_cte_reads.push_back(children_names[0]);
+				return "(SELECT first(" + value + ") FROM " + children_names[0] + ")";
+			};
+			parts.limit = render_bound(l.limit_str, l.limit_needs_child_scalar);
+			if (l.is_percentage && !parts.limit.empty()) {
+				parts.limit += " %";
+			}
+			parts.offset = render_bound(l.offset_str, l.offset_needs_child_scalar);
+			return node;
 		}
-
 		if (type == "TopN") {
-			const AstTopNNode &t = static_cast<const AstTopNNode &>(ast_node);
-			return make_uniq<TopNNode>(my_index, t.cte_column_names, children_names[0], t.order_items, t.limit,
-			                           t.offset);
+			const auto &top = static_cast<const AstTopNNode &>(ast_node);
+			auto node = make_uniq<SelectCte>(my_index, "topn", top.cte_column_names, children_names[0]);
+			node->parts.order_items = top.order_items;
+			if (top.limit > 0) {
+				node->parts.limit = std::to_string(top.limit);
+			}
+			if (top.offset > 0) {
+				node->parts.offset = std::to_string(top.offset);
+			}
+			return node;
 		}
-
 		if (type == "Distinct") {
 			const AstDistinctNode &d = static_cast<const AstDistinctNode &>(ast_node);
 			const auto &cols = d.cte_column_names.empty() ? children_column_lists[0] : d.cte_column_names;
@@ -1373,55 +1385,32 @@ public:
 		if (type == "Insert") {
 			const AstInsertNode &ins = static_cast<const AstInsertNode &>(root);
 			D_ASSERT(root.children.size() == 1);
-			unique_ptr<CteNode> last_cte = FlattenNode(*root.children[0]);
-			const size_t final_index = node_count++;
-			auto insert_node =
-			    make_uniq<InsertNode>(final_index, ins.target_table, last_cte->cte_name, ins.action_type);
-			cte_nodes.push_back(std::move(last_cte));
-			return make_uniq<CteList>(std::move(cte_nodes), std::move(insert_node), has_recursive_cte, dialect,
-			                          emit_spark_hints, root.plan_is_repeatable);
+			cte_nodes.push_back(FlattenNode(*root.children[0]));
+			return make_uniq<CteList>(std::move(cte_nodes), InsertNode {ins.target_table, ins.action_type},
+			                          has_recursive_cte, dialect, root.plan_is_repeatable);
 		}
 
 		// Regular SELECT: FlattenNode handles the entire subtree bottom-up.
 		unique_ptr<CteNode> last_cte = FlattenNode(root);
 
 		// Build the FinalReadNode: maps CTE column names back to original names.
-		vector<string> final_column_list;
+		FinalReadNode final_node;
 		const vector<string> &cte_cols = (type == "Project")
 		                                     ? static_cast<const AstProjectNode &>(root).cte_column_names
 		                                     : last_cte->cte_column_list;
 		const idx_t visible_count =
 		    root.visible_output_count == DConstants::INVALID_INDEX ? cte_cols.size() : root.visible_output_count;
-		if (visible_count > cte_cols.size()) {
+		if (visible_count > cte_cols.size() || visible_count > last_cte->cte_column_list.size()) {
 			throw InternalException("LPTS: final query has fewer columns than its logical output");
 		}
 
+		final_node.final_column_list.reserve(visible_count);
 		for (idx_t i = 0; i < visible_count; i++) {
-			const string &cte_col = cte_cols[i];
-			// Strip exactly one leading "t<digits>_" prefix (a generated table prefix) to recover the
-			// user-visible name (t1_name → name, t3_count_star → count_star). Bare names such as user
-			// aliases (e.g. "total_rev") have no such prefix and are left untouched.
-			size_t strip = 0;
-			if (cte_col.size() > 2 && cte_col[0] == 't') {
-				size_t d = 1;
-				while (d < cte_col.size() && cte_col[d] >= '0' && cte_col[d] <= '9') {
-					d++;
-				}
-				if (d > 1 && d < cte_col.size() && cte_col[d] == '_') {
-					strip = d + 1;
-				}
-			}
-			final_column_list.push_back(strip > 0 ? cte_col.substr(strip) : cte_col);
+			final_node.final_column_list.push_back(StripGeneratedTablePrefix(cte_cols[i]));
 		}
-
-		const size_t final_index = node_count++;
-		vector<string> visible_cte_cols(last_cte->cte_column_list.begin(),
-		                                last_cte->cte_column_list.begin() + visible_count);
-		auto final_node = make_uniq<FinalReadNode>(final_index, last_cte->cte_name, std::move(visible_cte_cols),
-		                                           std::move(final_column_list));
 		cte_nodes.push_back(std::move(last_cte));
 		return make_uniq<CteList>(std::move(cte_nodes), std::move(final_node), has_recursive_cte, dialect,
-		                          emit_spark_hints, root.plan_is_repeatable);
+		                          root.plan_is_repeatable);
 	}
 };
 
