@@ -264,6 +264,56 @@ SELECT contains(sql, 'CAST(NULL AS ARRAY(REAL))') FROM lpts_query('SELECT NULL::
 ----
 true
 
+# DuckDB binds LIKE as ~~ / !~~, ILIKE as ~~* / !~~*, LIKE ... ESCAPE as like_escape, and its LIKE optimizer
+# turns 'x%', '%x' and '%x%' into prefix / suffix / contains. None of these is Trino syntax. lpts_check
+# re-runs each rendered query in DuckDB, so the rows below are also checked against the original query.
+statement ok
+CREATE TABLE like_rows_trino (id INTEGER, s VARCHAR, p VARCHAR);
+
+statement ok
+INSERT INTO like_rows_trino VALUES (1, 'abc', 'a%'), (2, 'a_c', 'a\_c'), (3, 'A\_C', '%\_%'), (4, 'xBy', 'X_Y'),
+    (5, NULL, 'a'), (6, 'a%c', NULL), (7, 'ÄbC', 'äb%'), (8, '', '');
+
+statement ok
+SET lpts_dialect = 'trino';
+
+query IIIIIIIIIIIIII
+SELECT id, s LIKE p, s ILIKE p, s NOT LIKE p, s NOT ILIKE p, s LIKE p ESCAPE '\', s NOT ILIKE p ESCAPE '\',
+       s LIKE 'z' ESCAPE '', s LIKE 'a\_c', prefix(s, 'a'), suffix(s, 'c'), contains(s, 'b'), suffix(s, p),
+       s LIKE '%b%' OR s LIKE 'ab%' OR s LIKE '%bc'
+FROM like_rows_trino ORDER BY id;
+----
+1	true	true	false	false	true	false	false	false	true	true	true	false	true
+2	false	false	true	true	true	false	false	false	true	true	false	false	false
+3	true	true	false	false	true	false	false	false	false	false	false	false	false
+4	false	true	true	false	false	false	false	false	false	false	false	false	false
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+6	NULL	NULL	NULL	NULL	NULL	NULL	false	false	true	true	false	NULL	false
+7	false	true	true	false	false	false	false	false	false	false	true	false	true
+8	true	true	false	false	true	false	false	false	false	false	false	true	false
+
+query IIIIII
+SELECT NOT contains(sql, '~~') AND NOT contains(upper(sql), 'ILIKE'), contains(sql, '(s LIKE p)'),
+       contains(sql, '(lower(s) NOT LIKE lower(p))'), contains(sql, $$(lower(s) LIKE lower(p) ESCAPE '\')$$),
+       contains(sql, $$starts_with(s, 'a')$$), contains(sql, $$(strpos(s, 'b') > 0)$$)
+FROM lpts_query($$SELECT s LIKE p, s NOT ILIKE p, s ILIKE p ESCAPE '\', prefix(s, 'a'), contains(s, 'b'), suffix(s, p)
+FROM like_rows_trino$$);
+----
+true	true	true	true	true	true
+
+statement error
+SELECT sql FROM lpts_query($$SELECT id FROM like_rows_trino WHERE s GLOB p$$);
+----
+LPTS_UNSUPPORTED_FUNCTION
+
+# DuckDB's list constructor is Trino's ARRAY[...] constructor, cast to keep the element type.
+query I
+SELECT contains(sql, 'CAST(ARRAY[CAST(id AS DOUBLE)] AS ARRAY(DOUBLE))')
+   AND contains(sql, 'CAST(ARRAY[s, CAST(NULL AS VARCHAR)] AS ARRAY(VARCHAR))') AND NOT contains(sql, 'list_value')
+FROM lpts_query($$SELECT [id::DOUBLE] AS k, [s, NULL] AS y FROM like_rows_trino$$);
+----
+true
+
 statement ok
 SET lpts_dialect = 'duckdb';
 

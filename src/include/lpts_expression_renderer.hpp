@@ -59,6 +59,10 @@ public:
 	static string GroupingSetsToClause(const vector<string> &group_names, const vector<GroupingSet> &grouping_sets);
 
 private:
+	// Renders DuckDB's string matching functions (the LIKE family ~~, !~~, ~~*, !~~*, [not_][i]like_escape, and the
+	// prefix/suffix/contains forms of the LIKE optimizer) for POSTGRES and TRINO_PRESTO into `result`; returns false
+	// for any other function and refuses GLOB.
+	bool RenderStringMatchForDialect(const BoundFunctionExpression &func_expr, string &result) const;
 	string WindowFunctionName(const BoundWindowExpression &window) const;
 	string WindowRangeFrameOffsetToAliasedString(const BoundWindowExpression &window,
 	                                             const unique_ptr<Expression> &expr, bool preceding) const;
