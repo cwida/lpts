@@ -368,12 +368,20 @@ FROM like_rows_trino$$);
 ----
 true
 
-# Trino reads an integer literal beyond BIGINT as an error, so a larger HUGEINT constant casts its digits' text.
-query II
-SELECT id, CAST(id AS HUGEINT) + 99999999999999999999 FROM like_rows_trino WHERE id < 3 ORDER BY id;
+# Trino reads an integer literal beyond BIGINT as an error, so a larger HUGEINT constant casts its digits' text,
+# in a comparison too.
+query III
+SELECT id, CAST(id AS HUGEINT) + 99999999999999999999, (CAST(id AS HUGEINT) * id) > 99999999999999999999
+FROM like_rows_trino WHERE id < 3 ORDER BY id;
 ----
-1	100000000000000000000
-2	100000000000000000001
+1	100000000000000000000	false
+2	100000000000000000001	false
+
+query I
+SELECT contains(sql, $$> (CAST('99999999999999999999' AS DECIMAL(38,0)))$$) AND NOT contains(sql, '(99999999999999999999)')
+FROM lpts_query($$SELECT (CAST(id AS HUGEINT) * id) > 99999999999999999999 FROM like_rows_trino$$);
+----
+true
 
 statement error
 SELECT sql FROM lpts_query($$SELECT CAST(s AS HUGEINT) FROM like_rows_trino$$);

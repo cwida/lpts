@@ -1756,7 +1756,13 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			auto render_operand = [&](const Expression &operand, const Expression &peer) {
 				if (operand.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 				    operand.GetReturnType().IsNumeric() && operand.GetReturnType() == peer.GetReturnType()) {
-					return operand.Cast<BoundConstantExpression>().GetValue().ToSQLString();
+					const auto &value = operand.Cast<BoundConstantExpression>().GetValue();
+					// A HUGEINT beyond BIGINT has no bare literal in Trino.
+					if (value.type().id() == LogicalTypeId::HUGEINT && UsesDecimal38ForHugeint(dialect) &&
+					    dialect != SqlDialect::SPARK) {
+						return RenderValueForDialect(value, dialect);
+					}
+					return value.ToSQLString();
 				}
 				if (BoundCastExpression::IsCast(operand)) {
 					const auto &cast = operand.Cast<BoundFunctionExpression>();
