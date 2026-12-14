@@ -435,8 +435,9 @@ static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
 	return type.ToString();
 }
 
-// Spark, Trino and PostgreSQL have no 128-bit integer; each writes DuckDB's HUGEINT as the exact DECIMAL(38,0), and
-// refuses where a value may need HUGEINT's 39th digit.
+// Spark, Trino and PostgreSQL have no 128-bit integer; each writes DuckDB's HUGEINT casts and constants as the exact
+// DECIMAL(38,0), and refuses where a value may need HUGEINT's 39th digit. Trino and PostgreSQL write a constant
+// within BIGINT's range as an integer literal.
 static bool UsesDecimal38ForHugeint(SqlDialect dialect) {
 	return dialect == SqlDialect::SPARK || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES;
 }
@@ -531,6 +532,12 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		return value.ToSQLString();
 	case LogicalTypeId::HUGEINT:
 		if (UsesDecimal38ForHugeint(dialect)) {
+			int64_t small;
+			if (dialect != SqlDialect::SPARK && Hugeint::TryCast(value.GetValue<hugeint_t>(), small)) {
+				// An integer literal, as before HUGEINT had a mapping: it keeps integer-only consumers such as
+				// PostgreSQL's bit_and valid, and arithmetic with a DECIMAL(38,0) operand still widens to it.
+				return to_string(small);
+			}
 			const string integer = value.ToString();
 			const idx_t digits = !integer.empty() && integer[0] == '-' ? integer.size() - 1 : integer.size();
 			if (digits <= 38) {
