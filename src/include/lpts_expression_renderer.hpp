@@ -61,7 +61,7 @@ public:
 private:
 	// Renders DuckDB's string matching functions (the LIKE family ~~, !~~, ~~*, !~~*, [not_][i]like_escape, and the
 	// prefix/suffix/contains forms of the LIKE optimizer) for POSTGRES and TRINO_PRESTO into `result`; returns false
-	// for any other function and refuses GLOB.
+	// for any other function, and refuses GLOB and the escapes a dialect cannot express.
 	bool RenderStringMatchForDialect(const BoundFunctionExpression &func_expr, string &result) const;
 	string WindowFunctionName(const BoundWindowExpression &window) const;
 	string WindowRangeFrameOffsetToAliasedString(const BoundWindowExpression &window,

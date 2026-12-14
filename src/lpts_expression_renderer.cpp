@@ -29,6 +29,7 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/function/scalar/generic_common.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 
@@ -379,9 +380,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::DATE:
 		return "DATE";
 	case LogicalTypeId::TIME:
-		return "TIME";
+		// DuckDB's TIME and TIMESTAMP hold microseconds; a bare Trino TIME or TIMESTAMP is TIME(3) or TIMESTAMP(3).
+		return dialect == SqlDialect::TRINO_PRESTO ? "TIME(6)" : "TIME";
 	case LogicalTypeId::TIMESTAMP:
-		return "TIMESTAMP";
+		return dialect == SqlDialect::TRINO_PRESTO ? "TIMESTAMP(6)" : "TIMESTAMP";
 	case LogicalTypeId::TIMESTAMP_TZ:
 		if (dialect == SqlDialect::SPARK) {
 			// Both types represent an absolute instant and render it in the session time zone.
@@ -1151,6 +1153,36 @@ string UnquotedDatetimeUnitLiteral(const unique_ptr<Expression> &arg) {
 	return unit;
 }
 
+// The non-null VARCHAR value of a constant child, or nullptr.
+const string *ConstantString(const unique_ptr<Expression> &expr, string &storage) {
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return nullptr;
+	}
+	const auto &value = expr->Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+		return nullptr;
+	}
+	storage = StringValue::Get(value);
+	return &storage;
+}
+
+// DuckDB lets the escape character precede any character, which then matches literally. Trino accepts it only before
+// '%', '_' and itself, so drop it before any other character, which matches literally without it.
+string NormalizeTrinoLikePattern(const string &pattern, char escape) {
+	string result;
+	for (idx_t i = 0; i < pattern.size(); i++) {
+		if (pattern[i] == escape && i + 1 < pattern.size()) {
+			const char next = pattern[i + 1];
+			if (next != '%' && next != '_' && next != escape) {
+				continue;
+			}
+			result += pattern[i++];
+		}
+		result += pattern[i];
+	}
+	return result;
+}
+
 } // namespace
 
 bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpression &func_expr,
@@ -1164,8 +1196,8 @@ bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpr
 	}
 	if ((name == "prefix" || name == "suffix" || name == "contains") && children.size() == 2 &&
 	    children[0]->GetReturnType().id() == LogicalTypeId::VARCHAR) {
-		// DuckDB's LIKE optimizer turns 'x%', '%x' and '%x%' patterns into these. Both dialects have starts_with and
-		// strpos; a suffix compares the string's tail of the needle's length (all of it when the needle is longer).
+		// DuckDB's LIKE optimizer turns 'x%', '%x' and '%x%' patterns into these. Both dialects have starts_with,
+		// strpos and reverse; a suffix is a prefix of the reversed strings, which evaluates each operand once.
 		auto haystack = ExpressionToAliasedString(children[0]);
 		auto needle = ExpressionToAliasedString(children[1]);
 		if (name == "prefix") {
@@ -1173,8 +1205,7 @@ bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpr
 		} else if (name == "contains") {
 			result = "(strpos(" + haystack + ", " + needle + ") > 0)";
 		} else {
-			result = "(substr(" + haystack + ", greatest(length(" + haystack + ") - length(" + needle +
-			         ") + 1, 1)) = " + needle + ")";
+			result = "starts_with(reverse(" + haystack + "), reverse(" + needle + "))";
 		}
 		return true;
 	}
@@ -1188,24 +1219,55 @@ bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpr
 	}
 	const bool negated = name[0] == '!' || StringUtil::StartsWith(name, "not_");
 	const bool insensitive = StringUtil::Contains(name, "*") || StringUtil::Contains(name, "ilike");
-	// DuckDB's ILIKE lowercases the string and the pattern (not the escape character) and then matches as LIKE.
-	// Trino has no ILIKE, so it spells exactly that.
-	const bool lower_operands = insensitive && dialect == SqlDialect::TRINO_PRESTO;
-	auto operand = [&](idx_t i) {
-		auto sql = ExpressionToAliasedString(children[i]);
-		return lower_operands ? "lower(" + sql + ")" : sql;
+	// DuckDB's ILIKE lowercases the string, the pattern and the escape character, and then matches as LIKE. Neither
+	// PostgreSQL's ILIKE (whose escape is case-sensitive) nor Trino (which has no ILIKE) does exactly that, so both
+	// spell it out.
+	auto lowered = [&](const string &sql) {
+		return insensitive ? "lower(" + sql + ")" : sql;
 	};
-	result = "(" + operand(0) + (negated ? " NOT " : " ") + (insensitive && !lower_operands ? "ILIKE " : "LIKE ") +
-	         operand(1);
-	// An empty escape string means no escape character in DuckDB; Trino rejects ESCAPE ''.
-	const bool no_escape = !escaped || (children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-	                                    !children[2]->Cast<BoundConstantExpression>().GetValue().IsNull() &&
-	                                    children[2]->Cast<BoundConstantExpression>().GetValue().ToString().empty());
-	if (!no_escape) {
-		result += " ESCAPE " + ExpressionToAliasedString(children[2]);
+	auto refuse = [&](const string &reason) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "function", name, "BOUND_FUNCTION", reason);
+	};
+	string pattern = lowered(ExpressionToAliasedString(children[1]));
+	string escape_sql;
+	if (escaped) {
+		string escape_storage;
+		const string *escape = ConstantString(children[2], escape_storage);
+		if (escape && escape->size() > 1) {
+			refuse("the LIKE escape must be empty or one character");
+		}
+		if (dialect == SqlDialect::POSTGRES) {
+			escape_sql = escape
+			                 ? RenderValueForDialect(Value(insensitive ? StringUtil::Lower(*escape) : *escape), dialect)
+			                 : lowered(ExpressionToAliasedString(children[2]));
+		} else if (!escape) {
+			// An empty escape means no escape character in DuckDB, but Trino rejects ESCAPE ''.
+			refuse("Trino rejects the empty LIKE escape that DuckDB allows, so the escape must be a constant");
+		} else if (!escape->empty()) {
+			// Trino only accepts escape sequences it knows; rewriting them needs the pattern's text.
+			string pattern_storage;
+			const string *constant_pattern = ConstantString(children[1], pattern_storage);
+			if (!constant_pattern) {
+				refuse("Trino needs a constant LIKE pattern with an escape character to rewrite its escapes");
+			}
+			string pattern_text = *constant_pattern;
+			if (insensitive) {
+				auto size = LowerLength(pattern_text.c_str(), pattern_text.size());
+				string lower(size, '\0');
+				LowerCase(pattern_text.c_str(), pattern_text.size(), &lower[0]);
+				pattern_text = lower;
+			}
+			const char escape_char = insensitive ? StringUtil::CharacterToLower((*escape)[0]) : (*escape)[0];
+			pattern = RenderValueForDialect(Value(NormalizeTrinoLikePattern(pattern_text, escape_char)), dialect);
+			escape_sql = RenderValueForDialect(Value(string(1, escape_char)), dialect);
+		}
 	} else if (dialect == SqlDialect::POSTGRES) {
 		// DuckDB's LIKE without ESCAPE has no escape character; PostgreSQL's defaults to a backslash.
-		result += " ESCAPE ''";
+		escape_sql = "''";
+	}
+	result = "(" + lowered(ExpressionToAliasedString(children[0])) + (negated ? " NOT LIKE " : " LIKE ") + pattern;
+	if (!escape_sql.empty()) {
+		result += " ESCAPE " + escape_sql;
 	}
 	result += ")";
 	return true;

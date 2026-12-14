@@ -369,14 +369,18 @@ FROM like_rows_postgres ORDER BY id;
 7	false	true	true	false	false	false	false	false	false	false	true	false	true
 8	true	true	false	false	true	false	false	false	false	false	false	true	false
 
-query IIIIII
-SELECT NOT contains(sql, '~~'), contains(sql, $$(s LIKE p ESCAPE '')$$), contains(sql, $$(s NOT ILIKE p ESCAPE '')$$),
-       contains(sql, $$(s LIKE p ESCAPE '\')$$), contains(sql, $$starts_with(s, 'a')$$),
-       contains(sql, $$(substr(s, greatest(length(s) - length(p) + 1, 1)) = p)$$)
-FROM lpts_query($$SELECT s LIKE p, s NOT ILIKE p, s LIKE p ESCAPE '\', prefix(s, 'a'), contains(s, 'b'), suffix(s, p)
-FROM like_rows_postgres$$);
+# DuckDB's ILIKE lowercases the string, the pattern and the escape character, and then matches as LIKE. PostgreSQL's
+# ILIKE compares the escape case-sensitively, so LPTS spells it out. A suffix is a prefix of the reversed strings,
+# which evaluates each operand once.
+query IIIIIII
+SELECT NOT contains(sql, '~~') AND NOT contains(upper(sql), 'ILIKE'), contains(sql, $$(s LIKE p ESCAPE '')$$),
+       contains(sql, $$(lower(s) NOT LIKE lower(p) ESCAPE '')$$), contains(sql, $$(s LIKE p ESCAPE '\')$$),
+       contains(sql, $$(lower(s) LIKE lower(p) ESCAPE 'x')$$), contains(sql, $$starts_with(s, 'a')$$),
+       contains(sql, 'starts_with(reverse(s), reverse(p))')
+FROM lpts_query($$SELECT s LIKE p, s NOT ILIKE p, s LIKE p ESCAPE '\', s ILIKE p ESCAPE 'X', prefix(s, 'a'),
+    contains(s, 'b'), suffix(s, p) FROM like_rows_postgres$$);
 ----
-true	true	true	true	true	true
+true	true	true	true	true	true	true
 
 statement error
 SELECT sql FROM lpts_query($$SELECT id FROM like_rows_postgres WHERE s GLOB p$$);
