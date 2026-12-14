@@ -10,416 +10,79 @@ static void ThrowUnsupportedInputDialectFeature(SqlDialect dialect, const string
 	                              SqlDialectToString(dialect), feature_name, reason);
 }
 
-static bool UsesJavaDateFormat(SqlDialect dialect) {
-	return dialect == SqlDialect::SPARK || dialect == SqlDialect::HIVE;
-}
+// Input and output tokens are deliberately independent. For instance, MySQL's %M
+// means a month name, while DuckDB's %M means minutes.
+using PercentTokens = unordered_map<char, string>;
 
-static bool UsesPostgresDateFormat(SqlDialect dialect) {
-	return dialect == SqlDialect::POSTGRES || dialect == SqlDialect::REDSHIFT;
-}
-
-static bool UsesSnowflakeDateFormat(SqlDialect dialect) {
-	return dialect == SqlDialect::SNOWFLAKE;
-}
-
-static bool UsesMySQLMariaDBDateFormat(SqlDialect dialect) {
-	return dialect == SqlDialect::MYSQL_MARIADB;
-}
-
-static bool IsDuckDBDialect(SqlDialect dialect) {
-	return dialect == SqlDialect::DUCKDB;
-}
-
-static void ThrowUnsupportedDateFormatToken(SqlDialect dialect, char specifier) {
-	string token = specifier == '\0' ? "<trailing %>" : "%" + string(1, specifier);
-	ThrowLptsNotImplemented("LPTS_UNSUPPORTED_DATE_FORMAT_TOKEN", dialect, "date_format_token", token,
-	                        "date format conversion", "no verified equivalent token for target dialect");
-}
-
-static string ConvertDuckDBDateFormatToJava(const string &format, SqlDialect dialect) {
+static string ConvertPercentDateFormat(const string &format, SqlDialect dialect, const PercentTokens &tokens,
+                                       bool to_duckdb) {
 	string result;
 	for (idx_t i = 0; i < format.size(); i++) {
 		if (format[i] != '%') {
 			result += format[i];
 			continue;
 		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedDateFormatToken(dialect, '\0');
-		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-			result += "yyyy";
-			break;
-		case 'y':
-			result += "yy";
-			break;
-		case 'm':
-			result += "MM";
-			break;
-		case 'd':
-			result += "dd";
-			break;
-		case 'H':
-			result += "HH";
-			break;
-		case 'I':
-			result += "hh";
-			break;
-		case 'M':
-			result += "mm";
-			break;
-		case 'S':
-			result += "ss";
-			break;
-		case 'f':
-			result += "SSSSSS";
-			break;
-		case 'z':
-			result += "Z";
-			break;
-		case 'Z':
-			result += "z";
-			break;
-		case 'a':
-			result += "EEE";
-			break;
-		case 'A':
-			result += "EEEE";
-			break;
-		case 'b':
-			result += "MMM";
-			break;
-		case 'B':
-			result += "MMMM";
-			break;
-		case '%':
-			result += "%";
-			break;
-		default:
-			ThrowUnsupportedDateFormatToken(dialect, specifier);
-		}
-	}
-	return result;
-}
-
-static string ConvertDuckDBDateFormatToPostgres(const string &format, SqlDialect dialect) {
-	string result;
-	for (idx_t i = 0; i < format.size(); i++) {
-		if (format[i] != '%') {
-			result += format[i];
+		const bool trailing = ++i == format.size();
+		const char specifier = trailing ? '\0' : format[i];
+		const auto token = tokens.find(specifier);
+		if (token != tokens.end()) {
+			result += token->second;
 			continue;
 		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedDateFormatToken(dialect, '\0');
+		if (to_duckdb) {
+			if (trailing) {
+				ThrowUnsupportedInputDialectFeature(dialect, "date_format_token",
+				                                    "trailing '%' has no DuckDB equivalent");
+			}
+			ThrowUnsupportedInputDialectFeature(dialect, "%" + string(1, specifier),
+			                                    "no verified DuckDB date format equivalent");
 		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-			result += "YYYY";
-			break;
-		case 'y':
-			result += "YY";
-			break;
-		case 'm':
-			result += "MM";
-			break;
-		case 'd':
-			result += "DD";
-			break;
-		case 'H':
-			result += "HH24";
-			break;
-		case 'I':
-			result += "HH12";
-			break;
-		case 'M':
-			result += "MI";
-			break;
-		case 'S':
-			result += "SS";
-			break;
-		case 'f':
-			result += "US";
-			break;
-		case 'z':
-			result += "TZH:TZM";
-			break;
-		case 'Z':
-			result += "TZ";
-			break;
-		case 'a':
-			result += "Dy";
-			break;
-		case 'A':
-			result += "Day";
-			break;
-		case 'b':
-			result += "Mon";
-			break;
-		case 'B':
-			result += "Month";
-			break;
-		case '%':
-			result += "%";
-			break;
-		default:
-			ThrowUnsupportedDateFormatToken(dialect, specifier);
-		}
-	}
-	return result;
-}
-
-static string ConvertDuckDBDateFormatToSnowflake(const string &format, SqlDialect dialect) {
-	string result;
-	for (idx_t i = 0; i < format.size(); i++) {
-		if (format[i] != '%') {
-			result += format[i];
-			continue;
-		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedDateFormatToken(dialect, '\0');
-		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-			result += "YYYY";
-			break;
-		case 'y':
-			result += "YY";
-			break;
-		case 'm':
-			result += "MM";
-			break;
-		case 'd':
-			result += "DD";
-			break;
-		case 'H':
-			result += "HH24";
-			break;
-		case 'I':
-			result += "HH12";
-			break;
-		case 'M':
-			result += "MI";
-			break;
-		case 'S':
-			result += "SS";
-			break;
-		case 'f':
-			result += "FF6";
-			break;
-		case 'z':
-			result += "TZHTZM";
-			break;
-		case 'Z':
-			result += "TZH";
-			break;
-		case 'a':
-			result += "DY";
-			break;
-		case 'A':
-			result += "DY";
-			break;
-		case 'b':
-			result += "MON";
-			break;
-		case 'B':
-			result += "MMMM";
-			break;
-		case '%':
-			result += "%";
-			break;
-		default:
-			ThrowUnsupportedDateFormatToken(dialect, specifier);
-		}
-	}
-	return result;
-}
-
-static string ConvertDuckDBDateFormatToMySQLMariaDB(const string &format, SqlDialect dialect) {
-	string result;
-	for (idx_t i = 0; i < format.size(); i++) {
-		if (format[i] != '%') {
-			result += format[i];
-			continue;
-		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedDateFormatToken(dialect, '\0');
-		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-			result += "%Y";
-			break;
-		case 'y':
-			result += "%y";
-			break;
-		case 'm':
-			result += "%m";
-			break;
-		case 'd':
-			result += "%d";
-			break;
-		case 'H':
-			result += "%H";
-			break;
-		case 'I':
-			result += "%h";
-			break;
-		case 'M':
-			result += "%i";
-			break;
-		case 'S':
-			result += "%s";
-			break;
-		case 'f':
-			result += "%f";
-			break;
-		case 'j':
-			result += "%j";
-			break;
-		case 'p':
-			result += "%p";
-			break;
-		case 'U':
-			result += "%U";
-			break;
-		case 'w':
-			result += "%w";
-			break;
-		case 'a':
-			result += "%a";
-			break;
-		case 'W':
-		case 'A':
-			result += "%W";
-			break;
-		case 'b':
-			result += "%b";
-			break;
-		case 'B':
-			result += "%M";
-			break;
-		case '%':
-			result += "%%";
-			break;
-		default:
-			ThrowUnsupportedDateFormatToken(dialect, specifier);
-		}
+		const string name = specifier == '\0' ? "<trailing %>" : "%" + string(1, specifier);
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_DATE_FORMAT_TOKEN", dialect, "date_format_token", name,
+		                        "date format conversion", "no verified equivalent token for target dialect");
 	}
 	return result;
 }
 
 bool TryConvertDuckDBDateFormatForDialect(const string &format, SqlDialect dialect, string &result) {
-	if (UsesJavaDateFormat(dialect)) {
-		result = ConvertDuckDBDateFormatToJava(format, dialect);
-		return true;
-	}
-	if (UsesSnowflakeDateFormat(dialect)) {
-		result = ConvertDuckDBDateFormatToSnowflake(format, dialect);
-		return true;
-	}
-	if (UsesMySQLMariaDBDateFormat(dialect)) {
-		result = ConvertDuckDBDateFormatToMySQLMariaDB(format, dialect);
-		return true;
-	}
-	if (UsesPostgresDateFormat(dialect)) {
-		result = ConvertDuckDBDateFormatToPostgres(format, dialect);
-		return true;
-	}
-	return false;
-}
+	static const PercentTokens java = {{'Y', "yyyy"},   {'y', "yy"},  {'m', "MM"},   {'d', "dd"},
+	                                   {'H', "HH"},     {'I', "hh"},  {'M', "mm"},   {'S', "ss"},
+	                                   {'f', "SSSSSS"}, {'z', "Z"},   {'Z', "z"},    {'a', "EEE"},
+	                                   {'A', "EEEE"},   {'b', "MMM"}, {'B', "MMMM"}, {'%', "%"}};
+	static const PercentTokens postgres = {{'Y', "YYYY"}, {'y', "YY"},      {'m', "MM"},    {'d', "DD"},
+	                                       {'H', "HH24"}, {'I', "HH12"},    {'M', "MI"},    {'S', "SS"},
+	                                       {'f', "US"},   {'z', "TZH:TZM"}, {'Z', "TZ"},    {'a', "Dy"},
+	                                       {'A', "Day"},  {'b', "Mon"},     {'B', "Month"}, {'%', "%"}};
+	static const PercentTokens snowflake = {{'Y', "YYYY"}, {'y', "YY"},     {'m', "MM"},   {'d', "DD"},
+	                                        {'H', "HH24"}, {'I', "HH12"},   {'M', "MI"},   {'S', "SS"},
+	                                        {'f', "FF6"},  {'z', "TZHTZM"}, {'Z', "TZH"},  {'a', "DY"},
+	                                        {'A', "DY"},   {'b', "MON"},    {'B', "MMMM"}, {'%', "%"}};
+	static const PercentTokens mysql = {{'Y', "%Y"}, {'y', "%y"}, {'m', "%m"}, {'d', "%d"}, {'H', "%H"},
+	                                    {'I', "%h"}, {'M', "%i"}, {'S', "%s"}, {'f', "%f"}, {'j', "%j"},
+	                                    {'p', "%p"}, {'U', "%U"}, {'w', "%w"}, {'a', "%a"}, {'W', "%W"},
+	                                    {'A', "%W"}, {'b', "%b"}, {'B', "%M"}, {'%', "%%"}};
 
-static string ConvertPercentDateFormatToDuckDB(const string &format, SqlDialect dialect) {
-	string result;
-	for (idx_t i = 0; i < format.size(); i++) {
-		if (format[i] != '%') {
-			result += format[i];
-			continue;
-		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedInputDialectFeature(dialect, "date_format_token", "trailing '%' has no DuckDB equivalent");
-		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-		case 'y':
-		case 'm':
-		case 'd':
-		case 'H':
-		case 'I':
-		case 'f':
-		case 'j':
-		case 'p':
-		case 'U':
-		case 'w':
-		case '%':
-			result += "%";
-			result += specifier;
-			break;
-		case 'i':
-			result += "%M";
-			break;
-		case 's':
-		case 'S':
-			result += "%S";
-			break;
-		case 'b':
-			result += "%b";
-			break;
-		case 'M':
-			result += "%B";
-			break;
-		default:
-			ThrowUnsupportedInputDialectFeature(dialect, "%" + string(1, specifier),
-			                                    "no verified DuckDB date format equivalent");
-		}
+	const PercentTokens *tokens;
+	switch (dialect) {
+	case SqlDialect::SPARK:
+	case SqlDialect::HIVE:
+		tokens = &java;
+		break;
+	case SqlDialect::POSTGRES:
+	case SqlDialect::REDSHIFT:
+		tokens = &postgres;
+		break;
+	case SqlDialect::SNOWFLAKE:
+		tokens = &snowflake;
+		break;
+	case SqlDialect::MYSQL_MARIADB:
+		tokens = &mysql;
+		break;
+	default:
+		return false;
 	}
-	return result;
-}
-
-static string ConvertBigQueryPercentDateFormatToDuckDB(const string &format, SqlDialect dialect) {
-	string result;
-	for (idx_t i = 0; i < format.size(); i++) {
-		if (format[i] != '%') {
-			result += format[i];
-			continue;
-		}
-		if (i + 1 >= format.size()) {
-			ThrowUnsupportedInputDialectFeature(dialect, "date_format_token", "trailing '%' has no DuckDB equivalent");
-		}
-		char specifier = format[++i];
-		switch (specifier) {
-		case 'Y':
-		case 'y':
-		case 'm':
-		case 'd':
-		case 'H':
-		case 'I':
-		case 'M':
-		case 'S':
-		case 'f':
-		case 'j':
-		case 'p':
-		case 'U':
-		case 'w':
-		case '%':
-			result += "%";
-			result += specifier;
-			break;
-		case 'b':
-			result += "%b";
-			break;
-		case 'B':
-			result += "%B";
-			break;
-		default:
-			ThrowUnsupportedInputDialectFeature(dialect, "%" + string(1, specifier),
-			                                    "no verified DuckDB date format equivalent");
-		}
-	}
-	return result;
+	result = ConvertPercentDateFormat(format, dialect, *tokens, /*to_duckdb=*/false);
+	return true;
 }
 
 static bool MatchesCaseInsensitiveToken(const string &format, idx_t pos, const string &token) {
@@ -486,11 +149,17 @@ static string ConvertSnowflakeDateFormatToDuckDB(const string &format, SqlDialec
 }
 
 string ConvertInputDateFormatToDuckDB(const string &format, SqlDialect dialect, InputDateFormatStyle style) {
+	static const PercentTokens mysql = {{'Y', "%Y"}, {'y', "%y"}, {'m', "%m"}, {'d', "%d"}, {'H', "%H"}, {'I', "%I"},
+	                                    {'f', "%f"}, {'j', "%j"}, {'p', "%p"}, {'U', "%U"}, {'w', "%w"}, {'%', "%%"},
+	                                    {'i', "%M"}, {'s', "%S"}, {'S', "%S"}, {'b', "%b"}, {'M', "%B"}};
+	static const PercentTokens bigquery = {{'Y', "%Y"}, {'y', "%y"}, {'m', "%m"}, {'d', "%d"}, {'H', "%H"}, {'I', "%I"},
+	                                       {'M', "%M"}, {'S', "%S"}, {'f', "%f"}, {'j', "%j"}, {'p', "%p"}, {'U', "%U"},
+	                                       {'w', "%w"}, {'%', "%%"}, {'b', "%b"}, {'B', "%B"}};
 	switch (style) {
 	case InputDateFormatStyle::MYSQL_PERCENT:
-		return ConvertPercentDateFormatToDuckDB(format, dialect);
+		return ConvertPercentDateFormat(format, dialect, mysql, /*to_duckdb=*/true);
 	case InputDateFormatStyle::BIGQUERY_PERCENT:
-		return ConvertBigQueryPercentDateFormatToDuckDB(format, dialect);
+		return ConvertPercentDateFormat(format, dialect, bigquery, /*to_duckdb=*/true);
 	case InputDateFormatStyle::JAVA:
 		return ConvertJavaDateFormatToDuckDB(format, dialect);
 	case InputDateFormatStyle::POSTGRES:
