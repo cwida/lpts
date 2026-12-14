@@ -29,6 +29,7 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/function/scalar/generic_common.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 
@@ -379,9 +380,10 @@ static string RenderCastTargetType(const LogicalType &type, SqlDialect dialect) 
 	case LogicalTypeId::DATE:
 		return "DATE";
 	case LogicalTypeId::TIME:
-		return "TIME";
+		// DuckDB's TIME and TIMESTAMP hold microseconds; a bare Trino TIME or TIMESTAMP is TIME(3) or TIMESTAMP(3).
+		return dialect == SqlDialect::TRINO_PRESTO ? "TIME(6)" : "TIME";
 	case LogicalTypeId::TIMESTAMP:
-		return "TIMESTAMP";
+		return dialect == SqlDialect::TRINO_PRESTO ? "TIMESTAMP(6)" : "TIMESTAMP";
 	case LogicalTypeId::TIMESTAMP_TZ:
 		if (dialect == SqlDialect::SPARK) {
 			// Both types represent an absolute instant and render it in the session time zone.
@@ -433,7 +435,14 @@ static string RenderLiteralType(const LogicalType &type, SqlDialect dialect) {
 	return type.ToString();
 }
 
-static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
+// Spark, Trino and PostgreSQL have no 128-bit integer; each writes DuckDB's HUGEINT casts and constants as the exact
+// DECIMAL(38,0), and refuses where a value may need HUGEINT's 39th digit. Trino and PostgreSQL write a constant
+// within BIGINT's range as an integer literal.
+static bool UsesDecimal38ForHugeint(SqlDialect dialect) {
+	return dialect == SqlDialect::SPARK || dialect == SqlDialect::TRINO_PRESTO || dialect == SqlDialect::POSTGRES;
+}
+
+static bool CanRepresentHugeintCastAsDecimal38(const LogicalType &source_type) {
 	switch (source_type.id()) {
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
@@ -445,9 +454,9 @@ static bool SparkCanRepresentHugeintCastAsDecimal38(const LogicalType &source_ty
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::DECIMAL:
 	case LogicalTypeId::SQLNULL:
-		// Every value in these source domains fits in Spark's exact DECIMAL(38,0).
+		// Every value in these source domains fits in the exact DECIMAL(38,0).
 		// Do not apply this to HUGEINT itself: DuckDB's signed 128-bit range needs
-		// 39 decimal digits, while Spark DECIMAL is capped at precision 38.
+		// 39 decimal digits, while DECIMAL(38,0) is capped at precision 38.
 		return true;
 	default:
 		return false;
@@ -468,7 +477,7 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		if (value.type().id() == LogicalTypeId::SQLNULL) {
 			return "NULL";
 		}
-		if (dialect == SqlDialect::SPARK && value.type().id() == LogicalTypeId::HUGEINT) {
+		if (UsesDecimal38ForHugeint(dialect) && value.type().id() == LogicalTypeId::HUGEINT) {
 			return "CAST(NULL AS DECIMAL(38,0))";
 		}
 		if (dialect == SqlDialect::BIGQUERY &&
@@ -522,14 +531,23 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::HUGEINT:
-		if (dialect == SqlDialect::SPARK) {
+		if (UsesDecimal38ForHugeint(dialect)) {
+			int64_t small;
+			if (dialect != SqlDialect::SPARK && Hugeint::TryCast(value.GetValue<hugeint_t>(), small)) {
+				// An integer literal, as before HUGEINT had a mapping: it keeps integer-only consumers such as
+				// PostgreSQL's bit_and valid, and arithmetic with a DECIMAL(38,0) operand still widens to it.
+				return to_string(small);
+			}
 			const string integer = value.ToString();
 			const idx_t digits = !integer.empty() && integer[0] == '-' ? integer.size() - 1 : integer.size();
 			if (digits <= 38) {
-				return "CAST(" + integer + " AS DECIMAL(38,0))";
+				// Trino reads an integer literal as a BIGINT and rejects a larger one, so it casts the digits' text.
+				const string literal =
+				    dialect == SqlDialect::TRINO_PRESTO ? DialectQuoteString(integer, dialect) : integer;
+				return "CAST(" + literal + " AS DECIMAL(38,0))";
 			}
 			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", value.type().ToString(), "BOUND_CONSTANT",
-			                        "the HUGEINT constant needs 39 digits, beyond Spark DECIMAL(38,0)");
+			                        "the HUGEINT constant needs 39 digits, beyond DECIMAL(38,0)");
 		}
 		return value.ToSQLString();
 	case LogicalTypeId::VARCHAR:
@@ -1145,7 +1163,125 @@ string UnquotedDatetimeUnitLiteral(const unique_ptr<Expression> &arg) {
 	return unit;
 }
 
+// The non-null VARCHAR value of a constant child, or nullptr.
+const string *ConstantString(const unique_ptr<Expression> &expr, string &storage) {
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return nullptr;
+	}
+	const auto &value = expr->Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+		return nullptr;
+	}
+	storage = StringValue::Get(value);
+	return &storage;
+}
+
+// DuckDB lets the escape character precede any character, which then matches literally. Trino accepts it only before
+// '%', '_' and itself, so drop it before any other character, which matches literally without it.
+string NormalizeTrinoLikePattern(const string &pattern, char escape) {
+	string result;
+	for (idx_t i = 0; i < pattern.size(); i++) {
+		if (pattern[i] == escape && i + 1 < pattern.size()) {
+			const char next = pattern[i + 1];
+			if (next != '%' && next != '_' && next != escape) {
+				continue;
+			}
+			result += pattern[i++];
+		}
+		result += pattern[i];
+	}
+	return result;
+}
+
 } // namespace
+
+bool LptsExpressionRenderer::RenderStringMatchForDialect(const BoundFunctionExpression &func_expr,
+                                                         string &result) const {
+	D_ASSERT(dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO);
+	const string &name = func_expr.Function().GetName().GetIdentifierName();
+	const auto &children = func_expr.GetChildren();
+	if (name == "~~~" || name == "!~~~") {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "function", name, "BOUND_FUNCTION",
+		                        "no GLOB equivalent for target dialect");
+	}
+	if ((name == "prefix" || name == "suffix" || name == "contains") && children.size() == 2 &&
+	    children[0]->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+		// DuckDB's LIKE optimizer turns 'x%', '%x' and '%x%' patterns into these. Both dialects have starts_with,
+		// strpos and reverse; a suffix is a prefix of the reversed strings, which evaluates each operand once.
+		auto haystack = ExpressionToAliasedString(children[0]);
+		auto needle = ExpressionToAliasedString(children[1]);
+		if (name == "prefix") {
+			result = "starts_with(" + haystack + ", " + needle + ")";
+		} else if (name == "contains") {
+			result = "(strpos(" + haystack + ", " + needle + ") > 0)";
+		} else {
+			result = "starts_with(reverse(" + haystack + "), reverse(" + needle + "))";
+		}
+		return true;
+	}
+	const bool escaped =
+	    name == "like_escape" || name == "not_like_escape" || name == "ilike_escape" || name == "not_ilike_escape";
+	if (!escaped && name != "~~" && name != "!~~" && name != "~~*" && name != "!~~*") {
+		return false;
+	}
+	if (children.size() != (escaped ? 3u : 2u)) {
+		return false;
+	}
+	const bool negated = name[0] == '!' || StringUtil::StartsWith(name, "not_");
+	const bool insensitive = StringUtil::Contains(name, "*") || StringUtil::Contains(name, "ilike");
+	// DuckDB's ILIKE lowercases the string, the pattern and the escape character, and then matches as LIKE. Neither
+	// PostgreSQL's ILIKE (whose escape is case-sensitive) nor Trino (which has no ILIKE) does exactly that, so both
+	// spell it out.
+	auto lowered = [&](const string &sql) {
+		return insensitive ? "lower(" + sql + ")" : sql;
+	};
+	auto refuse = [&](const string &reason) {
+		ThrowLptsNotImplemented("LPTS_UNSUPPORTED_FUNCTION", dialect, "function", name, "BOUND_FUNCTION", reason);
+	};
+	string pattern = lowered(ExpressionToAliasedString(children[1]));
+	string escape_sql;
+	if (escaped) {
+		string escape_storage;
+		const string *escape = ConstantString(children[2], escape_storage);
+		if (escape && escape->size() > 1) {
+			refuse("the LIKE escape must be empty or one character");
+		}
+		if (dialect == SqlDialect::POSTGRES) {
+			escape_sql = escape
+			                 ? RenderValueForDialect(Value(insensitive ? StringUtil::Lower(*escape) : *escape), dialect)
+			                 : lowered(ExpressionToAliasedString(children[2]));
+		} else if (!escape) {
+			// An empty escape means no escape character in DuckDB, but Trino rejects ESCAPE ''.
+			refuse("Trino rejects the empty LIKE escape that DuckDB allows, so the escape must be a constant");
+		} else if (!escape->empty()) {
+			// Trino only accepts escape sequences it knows; rewriting them needs the pattern's text.
+			string pattern_storage;
+			const string *constant_pattern = ConstantString(children[1], pattern_storage);
+			if (!constant_pattern) {
+				refuse("Trino needs a constant LIKE pattern with an escape character to rewrite its escapes");
+			}
+			string pattern_text = *constant_pattern;
+			if (insensitive) {
+				auto size = LowerLength(pattern_text.c_str(), pattern_text.size());
+				string lower(size, '\0');
+				LowerCase(pattern_text.c_str(), pattern_text.size(), &lower[0]);
+				pattern_text = lower;
+			}
+			const char escape_char = insensitive ? StringUtil::CharacterToLower((*escape)[0]) : (*escape)[0];
+			pattern = RenderValueForDialect(Value(NormalizeTrinoLikePattern(pattern_text, escape_char)), dialect);
+			escape_sql = RenderValueForDialect(Value(string(1, escape_char)), dialect);
+		}
+	} else if (dialect == SqlDialect::POSTGRES) {
+		// DuckDB's LIKE without ESCAPE has no escape character; PostgreSQL's defaults to a backslash.
+		escape_sql = "''";
+	}
+	result = "(" + lowered(ExpressionToAliasedString(children[0])) + (negated ? " NOT LIKE " : " LIKE ") + pattern;
+	if (!escape_sql.empty()) {
+		result += " ESCAPE " + escape_sql;
+	}
+	result += ")";
+	return true;
+}
 
 bool LptsExpressionRenderer::IsCountStar(const string &name, idx_t argument_count) {
 	// DuckDB represents COUNT(*) as either count_star or the nullary count overload.
@@ -1620,7 +1756,13 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			auto render_operand = [&](const Expression &operand, const Expression &peer) {
 				if (operand.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 				    operand.GetReturnType().IsNumeric() && operand.GetReturnType() == peer.GetReturnType()) {
-					return operand.Cast<BoundConstantExpression>().GetValue().ToSQLString();
+					const auto &value = operand.Cast<BoundConstantExpression>().GetValue();
+					// A HUGEINT beyond BIGINT has no bare literal in Trino.
+					if (value.type().id() == LogicalTypeId::HUGEINT && UsesDecimal38ForHugeint(dialect) &&
+					    dialect != SqlDialect::SPARK) {
+						return RenderValueForDialect(value, dialect);
+					}
+					return value.ToSQLString();
 				}
 				if (BoundCastExpression::IsCast(operand)) {
 					const auto &cast = operand.Cast<BoundFunctionExpression>();
@@ -1696,14 +1838,14 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			}
 			expr_str << (BoundCastExpression::IsTryCast(cast_expr) ? "TRY_CAST(" : "CAST(");
 			expr_str << ExpressionToAliasedString(cast_child);
-			if (dialect == SqlDialect::SPARK && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT &&
-			    SparkCanRepresentHugeintCastAsDecimal38(cast_child.GetReturnType())) {
+			if (UsesDecimal38ForHugeint(dialect) && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT &&
+			    CanRepresentHugeintCastAsDecimal38(cast_child.GetReturnType())) {
 				expr_str << " AS DECIMAL(38,0))";
-			} else if (dialect == SqlDialect::SPARK && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT) {
+			} else if (UsesDecimal38ForHugeint(dialect) && cast_expr.GetReturnType().id() == LogicalTypeId::HUGEINT) {
 				ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", cast_expr.GetReturnType().ToString(),
 				                        "BOUND_CAST",
 				                        "source type " + cast_child.GetReturnType().ToString() +
-				                            " may use DuckDB HUGEINT's 39-digit range, beyond Spark DECIMAL(38,0)");
+				                            " may use DuckDB HUGEINT's 39-digit range, beyond DECIMAL(38,0)");
 			} else {
 				expr_str << " AS " + RenderCastTargetType(cast_expr.GetReturnType(), dialect) + ")";
 			}
@@ -1790,6 +1932,19 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			expr_str << "], " << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ")";
 			break;
 		}
+		// DuckDB's list constructor ([a, b]) is an ARRAY[...] constructor in PostgreSQL and Trino. The cast keeps the
+		// list's element type (and gives an empty list one).
+		if ((dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO) &&
+		    func_expr.Function().GetName().GetIdentifierName() == "list_value" &&
+		    func_expr.GetReturnType().id() == LogicalTypeId::LIST) {
+			CheckArrayTypeForDialect(func_expr.GetReturnType(), dialect);
+			expr_str << "CAST(ARRAY[";
+			for (idx_t i = 0; i < func_expr.GetChildren().size(); i++) {
+				expr_str << (i > 0 ? ", " : "") << ExpressionToAliasedString(func_expr.GetChildren()[i]);
+			}
+			expr_str << "] AS " << RenderLiteralType(func_expr.GetReturnType(), dialect) << ")";
+			break;
+		}
 		ValidateFunctionForDialect(func_expr, dialect);
 		if (TryRenderStructFieldAccess(*this, func_expr, dialect, expr_str)) {
 			break;
@@ -1824,6 +1979,13 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 			expr_str << "(strpos(" << ExpressionToAliasedString(func_expr.GetChildren()[0]) << ", "
 			         << ExpressionToAliasedString(func_expr.GetChildren()[1]) << ") > 0)";
 			break;
+		}
+		if (dialect == SqlDialect::POSTGRES || dialect == SqlDialect::TRINO_PRESTO) {
+			string like_sql;
+			if (RenderStringMatchForDialect(func_expr, like_sql)) {
+				expr_str << like_sql;
+				break;
+			}
 		}
 		// Dialect-specific function name remapping (see dialect_function_map.hpp).
 		string func_name = RemapFunctionNameForDialect(func_expr.Function().GetName().GetIdentifierName(), dialect);
