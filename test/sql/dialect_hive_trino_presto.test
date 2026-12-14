@@ -361,12 +361,19 @@ true
 # need the 39th digit is refused. A constant within BIGINT's range stays an integer literal.
 query I
 SELECT contains(sql, 'CAST(id AS DECIMAL(38,0))') AND contains(sql, 'CAST(NULL AS DECIMAL(38,0))')
-   AND contains(sql, '5 AS') AND contains(sql, 'CAST(99999999999999999999 AS DECIMAL(38,0))')
+   AND contains(sql, '5 AS') AND contains(sql, $$CAST('99999999999999999999' AS DECIMAL(38,0))$$)
    AND NOT contains(upper(sql), 'HUGEINT')
 FROM lpts_query($$SELECT CAST(id AS HUGEINT), NULL::HUGEINT, 5::HUGEINT, 99999999999999999999::HUGEINT
 FROM like_rows_trino$$);
 ----
 true
+
+# Trino reads an integer literal beyond BIGINT as an error, so a larger HUGEINT constant casts its digits' text.
+query II
+SELECT id, CAST(id AS HUGEINT) + 99999999999999999999 FROM like_rows_trino WHERE id < 3 ORDER BY id;
+----
+1	100000000000000000000
+2	100000000000000000001
 
 statement error
 SELECT sql FROM lpts_query($$SELECT CAST(s AS HUGEINT) FROM like_rows_trino$$);

@@ -541,7 +541,10 @@ string LptsExpressionRenderer::RenderValueForDialect(const Value &value, SqlDial
 			const string integer = value.ToString();
 			const idx_t digits = !integer.empty() && integer[0] == '-' ? integer.size() - 1 : integer.size();
 			if (digits <= 38) {
-				return "CAST(" + integer + " AS DECIMAL(38,0))";
+				// Trino reads an integer literal as a BIGINT and rejects a larger one, so it casts the digits' text.
+				const string literal =
+				    dialect == SqlDialect::TRINO_PRESTO ? DialectQuoteString(integer, dialect) : integer;
+				return "CAST(" + literal + " AS DECIMAL(38,0))";
 			}
 			ThrowLptsNotImplemented("LPTS_UNSUPPORTED_TYPE", dialect, "type", value.type().ToString(), "BOUND_CONSTANT",
 			                        "the HUGEINT constant needs 39 digits, beyond DECIMAL(38,0)");
