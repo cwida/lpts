@@ -48,6 +48,9 @@ public:
 	/// meaningful on the root node; the CTE serializer uses it to decide whether
 	/// repeated read subplans may be shared.
 	bool plan_is_repeatable = false;
+	/// Root only: share a repeated read subplan only where it ends in an aggregate, DISTINCT or
+	/// window (CommonSubplanReusePolicy::SHARE_AGGREGATES on a repeatable plan).
+	bool share_repeated_aggregates = false;
 	/// Visible column count of the complete logical query. Internal ORDER BY keys may be
 	/// carried through intermediate nodes but must not appear in the final SELECT.
 	idx_t visible_output_count = DConstants::INVALID_INDEX;

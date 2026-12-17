@@ -1,0 +1,209 @@
+# name: test/sql/shared_subplan.test
+# description: a subplan the input plan holds more than once is emitted once, whatever its consumers fuse with
+# group: [sql]
+
+require lpts
+
+statement ok
+SET lpts_check = true;
+
+statement ok
+CREATE TABLE t (g INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO t SELECT i % 7, i FROM range(100) r(i);
+
+statement ok
+CREATE TABLE u (g INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO u SELECT i, i * 10 FROM range(5) r(i);
+
+# DuckDB's own common-subplan optimizer would factor these plans before LPTS sees them. It cannot for
+# scans of an attached catalog, which is the case the serializer has to cover, so keep it out of the way.
+statement ok
+SET disabled_optimizers = 'common_subplan';
+
+# The inlined CTE leaves two copies of the aggregate. One consumer filters it (a HAVING once fused),
+# the other aggregates it again (a boundary), so the fused blocks of the two copies differ.
+statement ok
+SET VARIABLE repeated_aggregate = $$
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y
+$$;
+
+query IIII rowsort
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y;
+----
+0	15	100	4950
+1	15	100	4950
+5	14	100	4950
+6	14	100	4950
+
+# One scan of t, in a CTE that both consumers read.
+query III
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED ('), contains(sql, 'HAVING')
+FROM lpts_query(getvariable('repeated_aggregate'));
+----
+1	true	false
+
+# 'aggregates' shares the same subplan: it ends in an aggregate.
+statement ok
+SET lpts_common_subplan_reuse = 'aggregates';
+
+query III
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED ('), contains(sql, 'HAVING')
+FROM lpts_query(getvariable('repeated_aggregate'));
+----
+1	true	false
+
+query IIII rowsort
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y;
+----
+0	15	100	4950
+1	15	100	4950
+5	14	100	4950
+6	14	100	4950
+
+# 'preserve' keeps every occurrence, each fused with its own consumer.
+statement ok
+SET lpts_common_subplan_reuse = 'preserve';
+
+query III
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED ('), contains(sql, 'HAVING')
+FROM lpts_query(getvariable('repeated_aggregate'));
+----
+2	false	true
+
+# A repeated scan does not end in an aggregate: 'allow' shares it, 'aggregates' reads the table twice.
+statement ok
+SET lpts_common_subplan_reuse = 'allow';
+
+query II
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED (')
+FROM lpts_query('SELECT a.v, b.v FROM t a JOIN t b ON a.g = b.g AND a.v = b.v + 1');
+----
+1	true
+
+statement ok
+SET lpts_common_subplan_reuse = 'aggregates';
+
+query II
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED (')
+FROM lpts_query('SELECT a.v, b.v FROM t a JOIN t b ON a.g = b.g AND a.v = b.v + 1');
+----
+2	false
+
+query I
+SELECT count(*) FROM (SELECT a.v, b.v FROM t a JOIN t b ON a.g = b.g AND a.v = b.v + 1);
+----
+0
+
+# The repeated join below the aggregate is shared as part of it, not on its own: t and u are read once.
+statement ok
+SET VARIABLE repeated_join_aggregate = $$
+WITH a AS NOT MATERIALIZED (
+    SELECT t.g, count(*) AS c, sum(t.v + u.w) AS s FROM t JOIN u ON t.g = u.g GROUP BY t.g
+)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y
+$$;
+
+query II
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       (length(sql) - length(replace(sql, 'memory.main.u', ''))) / length('memory.main.u')
+FROM lpts_query(getvariable('repeated_join_aggregate'));
+----
+1	1
+
+query IIII rowsort
+WITH a AS NOT MATERIALIZED (
+    SELECT t.g, count(*) AS c, sum(t.v + u.w) AS s FROM t JOIN u ON t.g = u.g GROUP BY t.g
+)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y;
+----
+0	15	72	4932
+1	15	72	4932
+2	14	72	4932
+3	14	72	4932
+4	14	72	4932
+
+# Three readers of one aggregate, one of them through a window: still one scan.
+statement ok
+SET VARIABLE three_readers = $$
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts, z.c, z.r
+FROM (SELECT g, c, s FROM a WHERE s > 700) x,
+     (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y,
+     (SELECT g, c, s, rank() OVER (ORDER BY s DESC) AS r FROM a) z
+WHERE x.g = z.g
+$$;
+
+query I
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t')
+FROM lpts_query(getvariable('three_readers'));
+----
+1
+
+query IIIIII rowsort
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts, z.c, z.r
+FROM (SELECT g, c, s FROM a WHERE s > 700) x,
+     (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y,
+     (SELECT g, c, s, rank() OVER (ORDER BY s DESC) AS r FROM a) z
+WHERE x.g = z.g;
+----
+0	15	100	4950	15	2
+1	15	100	4950	15	1
+5	14	100	4950	14	4
+6	14	100	4950	14	3
+
+# A volatile aggregate must run once per occurrence: nothing is shared.
+query II
+SELECT (length(sql) - length(replace(sql, 'memory.main.t', ''))) / length('memory.main.t'),
+       contains(sql, 'AS MATERIALIZED (')
+FROM lpts_query($$
+WITH a AS NOT MATERIALIZED (SELECT g, count(*) AS c, sum(v + random()) AS s FROM t GROUP BY g)
+SELECT x.g, x.c, y.tc, y.ts
+FROM (SELECT g, c, s FROM a WHERE s > 700) x, (SELECT sum(c) AS tc, sum(s) AS ts FROM a) y
+$$);
+----
+2	false
+
+# Other dialects keep every occurrence.
+statement ok
+SET lpts_common_subplan_reuse = 'allow';
+
+statement ok
+SET lpts_dialect = 'spark';
+
+query II
+SELECT (length(sql) - length(replace(sql, 'GROUP BY', ''))) / length('GROUP BY'), contains(sql, 'MATERIALIZED')
+FROM lpts_query(getvariable('repeated_aggregate'));
+----
+2	false
+
+statement ok
+RESET lpts_dialect;
+
+statement ok
+SET lpts_common_subplan_reuse = 'everything';
+
+statement error
+SELECT sql FROM lpts_query('SELECT 1');
+----
+lpts_common_subplan_reuse must be 'allow', 'aggregates' or 'preserve'
+
+statement ok
+RESET lpts_common_subplan_reuse;

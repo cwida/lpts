@@ -167,6 +167,25 @@ static bool ReadMergePipeline(ClientContext &context) {
 	return true;
 }
 
+static CommonSubplanReusePolicy ReadReusePolicy(ClientContext &context) {
+	Value setting;
+	if (!context.TryGetCurrentSetting(Identifier("lpts_common_subplan_reuse"), setting) || setting.IsNull()) {
+		return CommonSubplanReusePolicy::ALLOW;
+	}
+	auto policy = StringUtil::Lower(setting.GetValue<string>());
+	if (policy == "allow") {
+		return CommonSubplanReusePolicy::ALLOW;
+	}
+	if (policy == "aggregates") {
+		return CommonSubplanReusePolicy::SHARE_AGGREGATES;
+	}
+	if (policy == "preserve") {
+		return CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES;
+	}
+	throw InvalidInputException("lpts_common_subplan_reuse must be 'allow', 'aggregates' or 'preserve', not '%s'",
+	                            policy);
+}
+
 static bool EnableDataDependentOptimizers(ClientContext &context) {
 	Value setting;
 	if (context.TryGetCurrentSetting(Identifier("lpts_enable_data_dependent_optimizers"), setting)) {
@@ -525,7 +544,7 @@ static string LptsPragmaFunction(ClientContext &context, const FunctionParameter
 #endif
 
 	SqlDialect dialect = ReadDialect(context);
-	auto ast = LogicalPlanToAst(context, plan, dialect);
+	auto ast = LogicalPlanToAst(context, plan, dialect, {}, ReadReusePolicy(context));
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
 	string result_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
@@ -572,7 +591,7 @@ static unique_ptr<FunctionData> LptsTableBind(ClientContext &context, TableFunct
 #endif
 
 	SqlDialect dialect = ReadDialect(context);
-	auto ast = LogicalPlanToAst(context, plan, dialect);
+	auto ast = LogicalPlanToAst(context, plan, dialect, {}, ReadReusePolicy(context));
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(context));
 
 	return BindSingleSqlResult(cte_list->ToQuery(true, {}, CteLayout::SCOPED), return_types, names);
@@ -858,7 +877,7 @@ static void LptsExplainSqlOptimize(OptimizerExtensionInput &input, unique_ptr<Lo
 	// operator, ...) propagates as a normal query error, just like the inner query would error.
 	auto inner_plan = PlanQuery(input.context, inner);
 	SqlDialect dialect = ReadDialect(input.context);
-	auto ast = LogicalPlanToAst(input.context, inner_plan, dialect);
+	auto ast = LogicalPlanToAst(input.context, inner_plan, dialect, {}, ReadReusePolicy(input.context));
 	auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
 	string sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
 
@@ -1501,7 +1520,7 @@ static void LptsCheckOptimize(OptimizerExtensionInput &input, unique_ptr<Logical
 
 		auto orig_for_lpts = PlanQuery(input.context, query);
 		rewrite_stage = CheckRewriteStage::LPTS_TRANSLATION;
-		auto ast = LogicalPlanToAst(input.context, orig_for_lpts, dialect);
+		auto ast = LogicalPlanToAst(input.context, orig_for_lpts, dialect, {}, ReadReusePolicy(input.context));
 		has_recursive_cte = has_recursive_cte || (dialect == SqlDialect::DUCKDB && AstHasRecursiveCte(*ast));
 		auto cte_list = AstToCteList(*ast, dialect, /*emit_spark_hints=*/false, ReadMergePipeline(input.context));
 		rewritten_sql = cte_list->ToQuery(true, {}, CteLayout::SCOPED);
@@ -1623,6 +1642,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Filter, and pushdown-free base-table scans) into one flat SELECT per query block "
 	                          "instead of one CTE per operator.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("lpts_common_subplan_reuse",
+	                          "Which repeated read subplans the DuckDB dialect emits once and shares: 'allow' "
+	                          "(all of them), 'aggregates' (only those ending in an aggregate, DISTINCT or "
+	                          "window) or 'preserve' (none).",
+	                          LogicalType::VARCHAR, Value("allow"));
 	config.AddExtensionOption(
 	    "lpts_check",
 	    "When true, transparently verify every top-level SELECT: the query returns its "
