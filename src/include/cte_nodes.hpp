@@ -83,6 +83,8 @@ public:
 	bool spark_broadcast_hint = false;
 	/// Preserve a LogicalMaterializedCTE boundary in dialects that support the hint.
 	bool materialized = false;
+	/// True when the plan this CTE completes ends in an aggregate, DISTINCT or window.
+	bool ends_in_aggregate = false;
 };
 
 class GetNode : public CteNode {
@@ -339,6 +341,12 @@ public:
 
 enum class CteLayout : uint8_t { FLAT, SCOPED };
 
+/// The CTEs of a dependency-ordered list that head a repeated subplan CteList::ToQuery shares: every
+/// occurrence of a CTE that repeats an earlier one (or is repeated by a later one) and is not read by
+/// another shared repeat. With `aggregates_only`, only CTEs that end in an aggregate count.
+unordered_set<const CteNode *> FindSharedCteHeads(const vector<unique_ptr<CteNode>> &nodes, SqlDialect dialect,
+                                                  bool aggregates_only);
+
 /// Verify the nesting of the complete DuckDB statement before replanning it.
 void CheckLptsSqlNesting(const string &sql);
 /// Verify parsed expression depth before binding, and optionally WITH scopes and CTE dependencies.
@@ -353,13 +361,16 @@ class CteList {
 	bool has_recursive_cte;            ///< True if any node is a RecursiveCteNode.
 	SqlDialect dialect;                ///< Dialect for the complete statement.
 	bool plan_is_repeatable;           ///< DuckDB proved the complete source plan repeatable.
+	bool share_repeated_aggregates;    ///< Share only the repeated CTEs that end in an aggregate.
 
 public:
 	// Constructor.
 	CteList(vector<unique_ptr<CteNode>> _nodes, RootNode _final_node, bool _has_recursive_cte = false,
-	        SqlDialect _dialect = SqlDialect::DUCKDB, bool _plan_is_repeatable = false)
+	        SqlDialect _dialect = SqlDialect::DUCKDB, bool _plan_is_repeatable = false,
+	        bool _share_repeated_aggregates = false)
 	    : nodes(std::move(_nodes)), final_node(std::move(_final_node)), has_recursive_cte(_has_recursive_cte),
-	      dialect(_dialect), plan_is_repeatable(_plan_is_repeatable) {
+	      dialect(_dialect), plan_is_repeatable(_plan_is_repeatable),
+	      share_repeated_aggregates(_share_repeated_aggregates) {
 	}
 	/// Serialize the CTE list into a SQL query string.
 	/// The legacy use_newlines argument is retained for callers. All layouts are pretty-printed.

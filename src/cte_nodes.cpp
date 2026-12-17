@@ -320,23 +320,6 @@ struct PreparedCte {
 	}
 };
 
-string BuildReuseSignature(const PreparedCte &entry, const unordered_map<string, string> &replacements,
-                           SqlDialect dialect) {
-	const auto &columns = entry.node->cte_column_list;
-	const auto prefix = std::to_string(columns.size()) + "\n";
-	if (auto *parts = entry.Select()) {
-		SelectParts canonical = *parts;
-		RenameParts(canonical, replacements, dialect);
-		unordered_map<string, string> output_names;
-		for (idx_t i = 0; i < columns.size(); i++) {
-			output_names[columns[i]] = "__lpts_output_" + std::to_string(i);
-		}
-		RenameParts(canonical, output_names, dialect);
-		return prefix + RenderSelectPretty(canonical, {}, 0, dialect);
-	}
-	return prefix + std::get<string>(entry.body);
-}
-
 vector<CteRead> CollectCteReads(const PreparedCte &entry, SqlDialect dialect) {
 	vector<CteRead> reads;
 	if (auto *parts = entry.Select()) {
@@ -375,6 +358,77 @@ void VisitIdentifierTokenPositions(const string &sql, CALLBACK &&callback) {
 		callback(sql.substr(start, i - start), start, i);
 	}
 }
+
+/// Recognizes a CTE that computes the same relation as an earlier one of a dependency-ordered list.
+class RepeatedCteMatcher {
+public:
+	explicit RepeatedCteMatcher(SqlDialect dialect) : dialect(dialect) {
+	}
+
+	/// The earlier CTE that `entry` repeats column for column, or nullptr for a first occurrence.
+	const CteNode *Match(const PreparedCte &entry) {
+		const auto &node = *entry.node;
+		nodes.emplace(node.cte_name, &node);
+		auto signature = node.materialized ? string() : Signature(entry);
+		if (signature.empty()) {
+			return nullptr;
+		}
+		auto match = first_occurrences.emplace(std::move(signature), &node);
+		if (match.second) {
+			return nullptr;
+		}
+		repeated.emplace(&node, match.first->second);
+		return match.first->second;
+	}
+
+private:
+	/// Text that two CTEs share only when they compute the same relation column for column: the body with each
+	/// input and input column named by position, next to the first occurrence of each input. Generated relation
+	/// and column names differ between two copies of a subplan; positions do not. Empty when the CTE cannot be
+	/// compared this way.
+	string Signature(const PreparedCte &entry) const {
+		const auto &columns = entry.node->cte_column_list;
+		auto signature = std::to_string(columns.size()) + "\n";
+		auto *parts = entry.Select();
+		if (!parts) {
+			return signature + std::get<string>(entry.body);
+		}
+		unordered_map<string, string> positional;
+		idx_t input_count = 0;
+		for (const auto &read : CollectCteReads(entry, dialect)) {
+			auto input = nodes.find(read.name);
+			if (input == nodes.end()) {
+				return string();
+			}
+			const auto input_name = "__lpts_input_" + std::to_string(input_count);
+			if (!positional.emplace(read.name, input_name).second) {
+				continue;
+			}
+			input_count++;
+			auto first = repeated.find(input->second);
+			signature += (first == repeated.end() ? input->second : first->second)->cte_name + "\n";
+			const auto &input_columns = input->second->cte_column_list;
+			for (idx_t i = 0; i < input_columns.size(); i++) {
+				// A name two inputs share says which input it reads only through its qualifier, which is
+				// not followed here.
+				if (!positional.emplace(input_columns[i], input_name + "_" + std::to_string(i)).second) {
+					return string();
+				}
+			}
+		}
+		for (idx_t i = 0; i < columns.size(); i++) {
+			positional.emplace(columns[i], "__lpts_output_" + std::to_string(i));
+		}
+		SelectParts canonical = *parts;
+		RenameParts(canonical, positional, dialect);
+		return signature + RenderSelectPretty(canonical, {}, 0, dialect);
+	}
+
+	SqlDialect dialect;
+	unordered_map<string, const CteNode *> nodes;
+	unordered_map<string, const CteNode *> first_occurrences;
+	unordered_map<const CteNode *, const CteNode *> repeated;
+};
 
 enum class CteReferenceKind : uint8_t { QUALIFIER, RELATION, OTHER };
 
@@ -1521,6 +1575,46 @@ CteBody RecursiveCteNode::BuildBody(SqlDialect dialect) const {
 	       recursive_step_sql + ")";
 }
 
+unordered_set<const CteNode *> FindSharedCteHeads(const vector<unique_ptr<CteNode>> &nodes, SqlDialect dialect,
+                                                  bool aggregates_only) {
+	RepeatedCteMatcher matcher(dialect);
+	unordered_map<const CteNode *, const CteNode *> first_occurrences;
+	vector<const CteNode *> shared;
+	unordered_set<string> read_by_shared;
+	for (auto &node : nodes) {
+		PreparedCte entry {node.get(), node->materialized, node->BuildBody(dialect), {}};
+		auto first = matcher.Match(entry);
+		if (!first) {
+			continue;
+		}
+		first_occurrences.emplace(node.get(), first);
+		if (aggregates_only && !node->ends_in_aggregate) {
+			continue;
+		}
+		shared.push_back(node.get());
+		for (auto &read : CollectCteReads(entry, dialect)) {
+			read_by_shared.insert(std::move(read.name));
+		}
+	}
+	// A shared repeat that another one reads is shared as part of its reader.
+	unordered_set<const CteNode *> shared_first_occurrences;
+	for (auto node : shared) {
+		if (!read_by_shared.count(node->cte_name)) {
+			shared_first_occurrences.insert(first_occurrences[node]);
+		}
+	}
+	// Every occurrence heads its copy, including one inside a larger shared subplan: all copies of that
+	// subplan must then split into the same CTEs to stay recognizable as repeats.
+	unordered_set<const CteNode *> heads;
+	for (auto &node : nodes) {
+		auto first = first_occurrences.find(node.get());
+		if (shared_first_occurrences.count(first == first_occurrences.end() ? node.get() : first->second)) {
+			heads.insert(node.get());
+		}
+	}
+	return heads;
+}
+
 /// Serialize the entire CTE list into a SQL string.
 /// Output format: WITH cte_0(...) AS (...), cte_1(...) AS (...), ... SELECT ...;
 string CteList::ToQuery(const bool use_newlines, const vector<string> &output_names, CteLayout layout) {
@@ -1541,46 +1635,26 @@ string CteList::ToQuery(const bool use_newlines, const vector<string> &output_na
 	// often volatile expressions, sampling, unknown table functions, recursive plans, or writes are evaluated.
 	vector<PreparedCte> prepared;
 	prepared.reserve(nodes.size());
-	unordered_map<string, idx_t> signature_to_prepared;
-	unordered_map<string, string> canonical_replacements;
 	unordered_set<string> reused_ctes;
-	const bool deduplicate = dialect == SqlDialect::DUCKDB && plan_is_repeatable && !has_recursive_cte;
+	const bool deduplicate =
+	    dialect == SqlDialect::DUCKDB && (plan_is_repeatable || share_repeated_aggregates) && !has_recursive_cte;
+	RepeatedCteMatcher matcher(dialect);
 	for (auto &node : nodes) {
 		PreparedCte entry {node.get(), node->materialized, node->BuildBody(dialect), {}};
-		if (deduplicate && !node->materialized) {
-			auto signature = BuildReuseSignature(entry, canonical_replacements, dialect);
-			auto match = signature_to_prepared.find(signature);
-			if (match != signature_to_prepared.end()) {
-				auto &representative = *prepared[match->second].node;
-				D_ASSERT(representative.cte_column_list.size() == node->cte_column_list.size());
-				canonical_replacements[node->cte_name] = representative.cte_name;
-				for (idx_t i = 0; i < node->cte_column_list.size(); i++) {
-					if (node->cte_column_list[i] != representative.cte_column_list[i]) {
-						canonical_replacements[node->cte_column_list[i]] = representative.cte_column_list[i];
-					}
-				}
-				reused_ctes.insert(representative.cte_name);
-				LPTS_DEBUG_PRINT("[LPTS-CTE] Reusing common subplan '" + representative.cte_name + "' for '" +
-				                 node->cte_name + "'");
+		auto first = deduplicate ? matcher.Match(entry) : nullptr;
+		if (first && (plan_is_repeatable || node->ends_in_aggregate)) {
+			reused_ctes.insert(first->cte_name);
+			LPTS_DEBUG_PRINT("[LPTS-CTE] Reusing common subplan '" + first->cte_name + "' for '" + node->cte_name +
+			                 "'");
 
-				// Keep the consumer-visible relation and column identities distinct. A positional alias CTE avoids
-				// turning a parent join into an ambiguous self-join while still sharing the expensive producer.
-				entry.body = SelectParts(representative.cte_name, representative.cte_column_list);
-				entry.reads.push_back({representative.cte_name, true});
-				prepared.push_back(std::move(entry));
-				continue;
-			}
-			signature_to_prepared.emplace(signature, prepared.size());
+			// Keep the consumer-visible relation and column identities distinct. A positional alias CTE avoids
+			// turning a parent join into an ambiguous self-join while still sharing the expensive producer.
+			entry.body = SelectParts(first->cte_name, first->cte_column_list);
+			entry.reads.push_back({first->cte_name, true});
+		} else {
+			entry.reads = CollectCteReads(entry, dialect);
 		}
-
-		entry.reads = CollectCteReads(entry, dialect);
 		prepared.push_back(std::move(entry));
-
-		// A retained CTE gives these names a new positional definition. References after this boundary belong to that
-		// output, not to an earlier duplicate producer that happened to use the same generated column identity.
-		for (const auto &column : node->cte_column_list) {
-			canonical_replacements.erase(column);
-		}
 	}
 
 	D_ASSERT(!nodes.empty());

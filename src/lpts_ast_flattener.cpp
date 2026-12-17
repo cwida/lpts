@@ -31,6 +31,12 @@ private:
 	/// Populated when flattening AstDelimJoinNode (before the right subtree); consumed by AstDelimGetNode.
 	unordered_map<TableIndex, string> delim_get_source_cte;
 
+	/// Heads of the repeated subplans the CTE list shares. Pipeline fusion stops below their consumer,
+	/// so every copy of the subplan becomes the same CTE whatever its consumer fuses with.
+	unordered_set<const AstNode *> shared_subplan_heads;
+	/// When set, records the operator each CTE completes.
+	unordered_map<const CteNode *, const AstNode *> *cte_operators = nullptr;
+
 	static string InlineJoinKeyword(JoinType join_type, const string &context) {
 		switch (join_type) {
 		case JoinType::INNER:
@@ -653,6 +659,9 @@ private:
 		int consumed = 0;
 		const AstNode *cur = &ast_node;
 		while (cur->children.size() == 1) {
+			if (cur != &ast_node && shared_subplan_heads.count(cur)) {
+				break; // a shared subplan is the FROM input of each of its consumers.
+			}
 			const string &t = cur->NodeType();
 			int chosen = -1;
 			if (t == "Limit") {
@@ -678,7 +687,8 @@ private:
 			} else if (t == "Filter") {
 				// A filter directly above an aggregate is a HAVING filter (post-aggregation); only
 				// admit it when there is a GROUP BY/aggregate below. Otherwise it is a WHERE filter.
-				const bool is_having = cur->children[0]->NodeType() == "Aggregate" && next_slot <= S_HAVING;
+				const bool is_having = cur->children[0]->NodeType() == "Aggregate" && next_slot <= S_HAVING &&
+				                       !shared_subplan_heads.count(cur->children[0].get());
 				if (is_having) {
 					chosen = S_HAVING;
 					having_n = &static_cast<const AstFilterNode &>(*cur);
@@ -965,10 +975,31 @@ private:
 		return right_cte_name; // not found (e.g. shared/registered CTE) — leave unchanged.
 	}
 
+	/// Mirrors DuckDB's CTEInlining::EndsInAggregateOrDistinct, which keeps such a CTE materialized
+	/// when it is read more than once.
+	static bool EndsInAggregate(const AstNode &ast_node) {
+		const string &type = ast_node.NodeType();
+		if (type == "Aggregate" || type == "Distinct" ||
+		    (type == "Project" && static_cast<const AstProjectNode &>(ast_node).is_window)) {
+			return true;
+		}
+		return ast_node.children.size() == 1 && EndsInAggregate(*ast_node.children[0]);
+	}
+
 	//--------------------------------------------------------------------------
 	// FlattenNode: post-order walk → produce CteNode for each AstNode
 	//--------------------------------------------------------------------------
 	unique_ptr<CteNode> FlattenNode(const AstNode &ast_node) {
+		auto cte = FlattenOperator(ast_node);
+		// A wrapper node (e.g. MaterializedCte) returns the CTE of the operator it wraps: keep that operator's facts.
+		cte->ends_in_aggregate = cte->ends_in_aggregate || EndsInAggregate(ast_node);
+		if (cte_operators) {
+			cte_operators->emplace(cte.get(), &ast_node);
+		}
+		return cte;
+	}
+
+	unique_ptr<CteNode> FlattenOperator(const AstNode &ast_node) {
 		const string &type = ast_node.NodeType();
 
 		// MaterializedCte: must flatten body first, store body info, then flatten outer query.
@@ -1376,18 +1407,49 @@ public:
 	    : dialect(dialect), emit_spark_hints(emit_spark_hints), merge_pipeline(merge_pipeline) {
 	}
 
+	/// Find the operators that head a repeated subplan. Fusion hides a repeat when the copies fuse with
+	/// different consumers (one into a HAVING block, the other below a second aggregate), so compare the
+	/// copies in the one-CTE-per-operator layout, where every operator has its own CTE.
+	void FindSharedSubplanHeads(const AstNode &plan, bool aggregates_only) {
+		AstFlattener operators(dialect, emit_spark_hints, /*merge_pipeline=*/false);
+		unordered_map<const CteNode *, const AstNode *> operator_of;
+		operators.cte_operators = &operator_of;
+		try {
+			operators.cte_nodes.push_back(operators.FlattenNode(plan));
+		} catch (std::exception &) {
+			// The fused layout can serialize plans that the per-operator layout refuses. Those keep their copies.
+			return;
+		}
+		if (operators.has_recursive_cte) {
+			return;
+		}
+		for (auto head : FindSharedCteHeads(operators.cte_nodes, dialect, aggregates_only)) {
+			auto op = operator_of.find(head);
+			if (op != operator_of.end()) {
+				shared_subplan_heads.insert(op->second);
+			}
+		}
+		LPTS_DEBUG_PRINT("[LPTS-CTE] " + std::to_string(shared_subplan_heads.size()) + " shared subplan heads");
+	}
+
 	/// Flatten the AST rooted at `root` into a CteList.
 	/// The root node is handled specially (it produces the FinalReadNode).
 	unique_ptr<CteList> Flatten(const AstNode &root) {
 		const string &type = root.NodeType();
+		const AstNode &plan = type == "Insert" ? *root.children[0] : root;
+		if (merge_pipeline && dialect == SqlDialect::DUCKDB &&
+		    (root.plan_is_repeatable || root.share_repeated_aggregates)) {
+			FindSharedSubplanHeads(plan, !root.plan_is_repeatable);
+		}
 
 		// INSERT INTO: the root is an AstInsertNode wrapping a child plan.
 		if (type == "Insert") {
 			const AstInsertNode &ins = static_cast<const AstInsertNode &>(root);
 			D_ASSERT(root.children.size() == 1);
-			cte_nodes.push_back(FlattenNode(*root.children[0]));
+			cte_nodes.push_back(FlattenNode(plan));
 			return make_uniq<CteList>(std::move(cte_nodes), InsertNode {ins.target_table, ins.action_type},
-			                          has_recursive_cte, dialect, root.plan_is_repeatable);
+			                          has_recursive_cte, dialect, root.plan_is_repeatable,
+			                          root.share_repeated_aggregates);
 		}
 
 		// Regular SELECT: FlattenNode handles the entire subtree bottom-up.
@@ -1410,7 +1472,7 @@ public:
 		}
 		cte_nodes.push_back(std::move(last_cte));
 		return make_uniq<CteList>(std::move(cte_nodes), std::move(final_node), has_recursive_cte, dialect,
-		                          root.plan_is_repeatable);
+		                          root.plan_is_repeatable, root.share_repeated_aggregates);
 	}
 };
 

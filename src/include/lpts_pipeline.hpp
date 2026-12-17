@@ -18,8 +18,14 @@ enum class CommonSubplanCompactionMode : uint8_t {
 };
 
 enum class CommonSubplanReusePolicy : uint8_t {
+	/// Emit every repeated read subplan once.
 	ALLOW,
+	/// Emit each occurrence of a repeated subplan separately.
 	PRESERVE_SOURCE_OCCURRENCES,
+	/// Emit a repeated subplan once only where it ends in an aggregate, DISTINCT or window, the shape
+	/// DuckDB keeps materialized for a CTE that is read more than once. Repeated scans and joins stay
+	/// separate occurrences, so no base table is buffered to share it.
+	SHARE_AGGREGATES,
 };
 
 /// Factor repeated logical subplans into materialized CTEs before SQL serialization.

@@ -3224,10 +3224,11 @@ unique_ptr<AstNode> LogicalPlanToAst(ClientContext &context, unique_ptr<LogicalO
 	// resolve the complete tree once at the public conversion entry point.
 	plan->ResolveOperatorTypes();
 	const bool plan_is_repeatable =
-	    reuse_policy == CommonSubplanReusePolicy::ALLOW && LogicalSubtreeIsRepeatable(*plan);
+	    reuse_policy != CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES && LogicalSubtreeIsRepeatable(*plan);
 	AstBuilder builder(context, dialect, snapshot_resolver);
 	auto root = builder.Build(plan);
-	root->plan_is_repeatable = plan_is_repeatable;
+	root->plan_is_repeatable = plan_is_repeatable && reuse_policy == CommonSubplanReusePolicy::ALLOW;
+	root->share_repeated_aggregates = plan_is_repeatable && reuse_policy == CommonSubplanReusePolicy::SHARE_AGGREGATES;
 	root->visible_output_count = plan->types.size();
 	return root;
 }
