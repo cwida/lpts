@@ -18,3 +18,69 @@ SELECT id, amount FROM between_items WHERE d BETWEEN DATE '1997-01-01' AND DATE 
 
 statement ok
 SELECT id FROM between_items WHERE amount NOT BETWEEN 15 AND 25 ORDER BY id;
+
+# An inclusive range in a join condition stays one BETWEEN predicate. The planner estimates BETWEEN and a
+# pair of comparisons differently, so splitting it can give the rendered query another join order.
+statement ok
+CREATE TABLE between_versions (id INTEGER, valid_from TIMESTAMP, valid_to TIMESTAMP, label VARCHAR);
+
+statement ok
+INSERT INTO between_versions VALUES
+	(1, TIMESTAMP '1996-01-01', TIMESTAMP '1997-03-31 23:59:59', 'old'),
+	(1, TIMESTAMP '1997-04-01', TIMESTAMP '9999-12-31', 'new'),
+	(2, TIMESTAMP '1996-01-01', TIMESTAMP '9999-12-31', 'only'),
+	(3, TIMESTAMP '1999-01-01', TIMESTAMP '9999-12-31', 'late');
+
+query IT
+SELECT i.id, v.label FROM between_items i JOIN between_versions v ON i.id = v.id AND i.d BETWEEN v.valid_from AND v.valid_to ORDER BY i.id;
+----
+1	old
+2	only
+
+query II
+SELECT sql LIKE '% BETWEEN (%' AS keeps_between, sql NOT LIKE '%>=%' AS no_split_comparison
+FROM lpts_query('SELECT i.id, v.label FROM between_items i JOIN between_versions v ON i.id = v.id AND i.d BETWEEN v.valid_from AND v.valid_to');
+----
+true	true
+
+# NOT BETWEEN keeps its two comparisons.
+query I
+SELECT i.id FROM between_items i JOIN between_versions v ON i.id = v.id AND i.d NOT BETWEEN v.valid_from AND v.valid_to ORDER BY i.id;
+----
+1
+3
+
+# Mixed-type bounds: the casts the binder adds stay inside the single predicate.
+query I
+SELECT id FROM between_items WHERE amount BETWEEN 9.5 AND 20 ORDER BY id;
+----
+1
+2
+
+query I
+SELECT i.id FROM between_items i JOIN between_versions v ON i.id = v.id AND CAST(i.amount AS BIGINT) BETWEEN v.id AND v.id * 15 ORDER BY i.id;
+----
+1
+1
+2
+3
+
+# A half-open range is not an inclusive BETWEEN and keeps its comparisons.
+query I
+SELECT i.id FROM between_items i JOIN between_versions v ON i.id = v.id AND i.d >= v.valid_from AND i.d < v.valid_to ORDER BY i.id;
+----
+1
+2
+
+# Other dialects keep the two comparisons.
+statement ok
+SET lpts_check = false;
+
+statement ok
+SET lpts_dialect = 'spark';
+
+query II
+SELECT sql NOT LIKE '% BETWEEN %' AS no_between, sql LIKE '%>=%' AS split_comparison
+FROM lpts_query('SELECT i.id, v.label FROM between_items i JOIN between_versions v ON i.id = v.id AND i.d BETWEEN v.valid_from AND v.valid_to');
+----
+true	true

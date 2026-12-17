@@ -1783,8 +1783,20 @@ string LptsExpressionRenderer::ExpressionToAliasedString(const Expression &expr)
 		if (expression->GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
 			const auto &between_expr = expression->Cast<BoundFunctionExpression>();
 			string input = ExpressionToAliasedString(BoundBetweenExpression::Input(between_expr));
-			string lower_op = ExpressionTypeToOperator(BoundBetweenExpression::LowerComparisonType(between_expr));
-			string upper_op = ExpressionTypeToOperator(BoundBetweenExpression::UpperComparisonType(between_expr));
+			const auto lower_type = BoundBetweenExpression::LowerComparisonType(between_expr);
+			const auto upper_type = BoundBetweenExpression::UpperComparisonType(between_expr);
+			if (IsDuckDBDialect(dialect) && lower_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+			    upper_type == ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+				// Keep an inclusive range as one predicate. DuckDB estimates BETWEEN and a pair of
+				// comparisons differently, so splitting it gives the rendered query another join order
+				// than the query it was rendered from. Other dialects keep the two comparisons.
+				expr_str << "((" << input << ") BETWEEN ("
+				         << ExpressionToAliasedString(BoundBetweenExpression::LowerBound(between_expr)) << ") AND ("
+				         << ExpressionToAliasedString(BoundBetweenExpression::UpperBound(between_expr)) << "))";
+				break;
+			}
+			string lower_op = ExpressionTypeToOperator(lower_type);
+			string upper_op = ExpressionTypeToOperator(upper_type);
 			expr_str << "((" << input << ") " << lower_op << " ("
 			         << ExpressionToAliasedString(BoundBetweenExpression::LowerBound(between_expr)) << ")) AND (("
 			         << input << ") " << upper_op << " ("
