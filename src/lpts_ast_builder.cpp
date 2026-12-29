@@ -5,7 +5,6 @@
 #include "lpts_debug.hpp"
 #include "dialect_function_map.hpp"
 #include "lpts_expression_renderer.hpp"
-#include "duckdb/main/connection.hpp"
 #include "duckdb/optimizer/common_subplan_optimizer.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/common/sql_identifier.hpp"
@@ -471,10 +470,6 @@ private:
 		                              "More than one row returned by a subquery used as an expression");
 	}
 
-	/// Cache: DuckLake catalog name → current snapshot_id.
-	/// Populated lazily on first DuckLake scan per catalog.
-	unordered_map<string, idx_t> ducklake_current_snapshots;
-
 	static bool IsDuckDBDialect(SqlDialect dialect) {
 		return dialect == SqlDialect::DUCKDB;
 	}
@@ -584,22 +579,6 @@ private:
 			clause += " REPEATABLE (" + std::to_string(options.GetSeed()) + ")";
 		}
 		return clause;
-	}
-
-	/// Query the current snapshot_id for a DuckLake catalog.
-	idx_t GetDuckLakeCurrentSnapshot(const string &catalog_name) {
-		auto it = ducklake_current_snapshots.find(catalog_name);
-		if (it != ducklake_current_snapshots.end()) {
-			return it->second;
-		}
-		Connection con(*context.db);
-		auto result = con.Query("SELECT id FROM " + SQLIdentifier::ToString(catalog_name) + ".current_snapshot()");
-		idx_t snap_id = DConstants::INVALID_INDEX;
-		if (!result->HasError() && result->RowCount() > 0) {
-			snap_id = result->Collection().GetValue(0, 0).GetValue<idx_t>();
-		}
-		ducklake_current_snapshots[catalog_name] = snap_id;
-		return snap_id;
 	}
 
 	/// Global map: ColumnBinding → ColStruct.
@@ -1292,27 +1271,11 @@ private:
 			idx_t ducklake_snapshot_id = 0;
 			if (get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info) {
 				auto &func_info = get.function.function_info->Cast<DuckLakeFunctionInfo>();
-				// AT VERSION: only emit for explicit time-travel scans, NOT for
-				// regular current-snapshot scans. Every ducklake_scan has a valid
-				// snapshot_id (the current transaction's), but emitting AT VERSION
-				// for those would pin stored queries (e.g. MV definitions) to a
-				// specific snapshot instead of reading current data.
-				// Detection: compare the scan's snapshot against the transaction's
-				// current snapshot (same pattern as ducklake_scan.cpp:158).
-				if (func_info.scan_type == DuckLakeScanType::SCAN_TABLE) {
-					// Detect explicit time travel by comparing the scan's snapshot
-					// against the catalog's current snapshot. Regular scans use the
-					// current snapshot; AT VERSION scans use a historical one.
-					auto catalog_entry = get.GetTable();
-					if (catalog_entry) {
-						string cat_name = catalog_entry->ParentCatalog().GetName().GetIdentifierName();
-						idx_t current_snap = GetDuckLakeCurrentSnapshot(cat_name);
-						if (current_snap != DConstants::INVALID_INDEX &&
-						    func_info.snapshot.snapshot_id != current_snap) {
-							is_ducklake_time_travel = true;
-							ducklake_snapshot_id = func_info.snapshot.snapshot_id;
-						}
-					}
+				// Only a scan with an AT clause excludes local changes. Any other one also has a snapshot, the one of
+				// its transaction, but emitting it would pin a stored query (e.g. an MV definition) to old data.
+				if (func_info.scan_type == DuckLakeScanType::SCAN_TABLE && !func_info.include_local_changes) {
+					is_ducklake_time_travel = true;
+					ducklake_snapshot_id = func_info.snapshot.snapshot_id;
 				}
 				if (func_info.scan_type == DuckLakeScanType::SCAN_INSERTIONS ||
 				    func_info.scan_type == DuckLakeScanType::SCAN_DELETIONS) {
@@ -1679,11 +1642,12 @@ private:
 			                                      std::move(column_names), std::move(cte_column_names),
 			                                      std::move(table_filters), table_function_output_count);
 			get_node->table_function_alias = std::move(table_function_alias);
-			if (is_ducklake_time_travel) {
+			if (catalog_entry && snapshot_resolver) {
+				get_node->snapshot = snapshot_resolver(*catalog_entry);
+			}
+			if (is_ducklake_time_travel && !get_node->snapshot) {
 				get_node->snapshot =
 				    make_uniq<AtClause>("VERSION", ConstantExpression::FromValue(Value::UBIGINT(ducklake_snapshot_id)));
-			} else if (catalog_entry && snapshot_resolver) {
-				get_node->snapshot = snapshot_resolver(*catalog_entry);
 			}
 			// Only carry the flags when at least one column is a struct-extract expression; an all-false
 			// vector is equivalent to "empty" and the renderers treat empty as all plain identifiers.

@@ -237,3 +237,46 @@ FROM lpts_query($$
 $$);
 ----
 2
+
+# ==========================================
+# Only an AT clause pins a version: the snapshot of a transaction is not time travel, even an outdated one
+# ==========================================
+
+statement ok con1
+SET lpts_check=true;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM dl.categories;
+----
+2
+
+# Another connection commits a newer version.
+statement ok con2
+INSERT INTO dl.categories VALUES (3, 'Toys');
+
+query I con1
+SELECT sql LIKE '%AT (%' FROM lpts_query('SELECT cat_name FROM dl.categories');
+----
+0
+
+statement ok con1
+INSERT INTO dl.categories VALUES (4, 'Books');
+
+# A pinned version would hide the row that this transaction inserted.
+query I con1
+SELECT count(*) FROM dl.categories;
+----
+3
+
+statement ok con1
+COMMIT;
+
+# An AT clause stays, also when it names the current version.
+query II
+SELECT (SELECT id FROM dl.current_snapshot()), sql LIKE '%AT (VERSION =>%'
+FROM lpts_query('SELECT cat_name FROM dl.categories AT (VERSION => 8)');
+----
+8	1
